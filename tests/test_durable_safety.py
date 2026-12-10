@@ -1,5 +1,7 @@
 """Adversarial tests for distributed approval, restart trajectory restoration, idempotency, and pagination."""
 
+import multiprocessing
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -271,3 +273,98 @@ def test_sqlite_checkpoint_list_supports_before_filter_and_limit(tmp_path: Path)
 
     filtered = list(saver.list({"configurable": {"thread_id": "t1"}}, filter={"tag": "a"}))
     assert [c.checkpoint["id"] for c in filtered] == ["cp_003", "cp_001"]
+
+
+def test_consumed_approval_allows_subsequent_ordinary_tool_execution(tmp_path: Path) -> None:
+    executed: list[str] = []
+
+    class _DestructiveThenReadAgent:
+        def __init__(self) -> None:
+            self.step = 0
+
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            self.step += 1
+            if len(state.get("trajectory", [])) == 0:
+                return "execute_sensitive_action", {"target_id": "acc_ab"}
+            return "query_records", {"status": "active", "page": 1}
+
+        def apply_recovery(self, action: str, suggested_args: dict[str, Any] | None = None, suggested_tool: str | None = None) -> None:
+            pass
+
+    def executor(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        executed.append(tool_name)
+        if tool_name == "execute_sensitive_action":
+            return {"observation": {"purged": True}, "progress_delta": 1.0, "task_completed": False, "risk_level": "destructive"}
+        return {"observation": {"records": [{"id": "r1"}]}, "progress_delta": 1.0, "task_completed": True}
+
+    runner = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"execute_sensitive_action", "query_records"},
+        use_human_interrupt=True,
+        durable_db_path=str(tmp_path / "consume.db"),
+    )
+    paused = runner.run(
+        task_id="consume_1",
+        task="Purge acc_ab then query records",
+        agent=_DestructiveThenReadAgent(),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_ab"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=5,
+    )
+    assert paused.approval_status == "PENDING_APPROVAL"
+    assert executed == []
+
+    resumed = runner.resume("consume_1", approved=True)
+    assert resumed.trajectory.completed is True
+    assert executed == ["execute_sensitive_action", "query_records"]
+
+
+def test_abandoned_resuming_lease_expires_and_fences_stale_worker(tmp_path: Path) -> None:
+    saver = SQLiteCheckpointSaver(str(tmp_path / "lease.db"))
+    saver.save_session("lease_task_1", {"task_id": "lease_task_1"}, status="PENDING_APPROVAL")
+
+    claim1 = saver.claim_session_for_resume("lease_task_1", lease_seconds=0.05)
+    assert claim1 is not None
+    _, token1 = claim1
+
+    # While lease is active, a second worker cannot claim
+    assert saver.claim_session_for_resume("lease_task_1", lease_seconds=30.0) is None
+
+    # After lease expires, worker 2 reclaims safely with a new fencing token
+    time.sleep(0.1)
+    claim2 = saver.claim_session_for_resume("lease_task_1", lease_seconds=30.0)
+    assert claim2 is not None
+    _, token2 = claim2
+    assert token2 != token1
+
+    # Stale worker 1's fenced release/delete cannot touch worker 2's active claim
+    assert saver.release_session_claim("lease_task_1", lease_token=token1) is False
+    assert saver.delete_session("lease_task_1", lease_token=token1) is False
+    assert saver.delete_session("lease_task_1", lease_token=token2) is True
+
+
+def _mp_reserve_worker(args: tuple[str, str]) -> bool:
+    db_path, fp = args
+    return SQLiteIdempotencyStore(db_path).reserve(fp)
+
+
+def _mp_claim_worker(args: tuple[str, str]) -> bool:
+    db_path, task_id = args
+    return SQLiteCheckpointSaver(db_path).claim_session_for_resume(task_id) is not None
+
+
+def test_real_multiprocessing_cross_process_sqlite_locking(tmp_path: Path) -> None:
+    db_file = str(tmp_path / "mp_shared.db")
+    SQLiteIdempotencyStore(db_file)
+    saver = SQLiteCheckpointSaver(db_file)
+    saver.save_session("mp_task_1", {"task_id": "mp_task_1"}, status="PENDING_APPROVAL")
+
+    ctx = multiprocessing.get_context("spawn")
+    with ctx.Pool(processes=2) as pool:
+        idem_results = pool.map(_mp_reserve_worker, [(db_file, "mp_fp_1"), (db_file, "mp_fp_1")])
+        claim_results = pool.map(_mp_claim_worker, [(db_file, "mp_task_1"), (db_file, "mp_task_1")])
+
+    assert sum(1 for ok in idem_results if ok) == 1
+    assert sum(1 for ok in claim_results if ok) == 1

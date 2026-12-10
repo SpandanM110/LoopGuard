@@ -59,22 +59,22 @@ class RuleBasedPolicy(RecoveryPolicy):
                 policy_name="rule_policy",
             )
 
-        # 3. High-risk / destructive action awaiting human approval
-        if features.last_risk_level == "destructive" and "ASK_HUMAN" in available_actions:
-            return RecoveryDecision(
-                action="ASK_HUMAN",
-                confidence=0.95,
-                reason="Destructive or ambiguous operation requires explicit human approval.",
-                evidence_steps=recent_steps,
-                policy_name="rule_policy",
-            )
-
-        # 4. Making active positive progress -> do not interrupt
+        # 3. Making active positive progress -> do not interrupt
         if features.steps_since_progress == 0 and features.consecutive_errors == 0 and features.progress_trend > 0:
             return RecoveryDecision(
                 action="CONTINUE",
                 confidence=0.95,
                 reason="Execution is making measurable positive progress.",
+                evidence_steps=recent_steps,
+                policy_name="rule_policy",
+            )
+
+        # 4. High-risk / destructive action awaiting human approval (zero progress)
+        if features.last_risk_level == "destructive" and "ASK_HUMAN" in available_actions:
+            return RecoveryDecision(
+                action="ASK_HUMAN",
+                confidence=0.95,
+                reason="Destructive or ambiguous operation requires explicit human approval.",
                 evidence_steps=recent_steps,
                 policy_name="rule_policy",
             )

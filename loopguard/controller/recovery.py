@@ -256,7 +256,7 @@ class SafetyController:
     @staticmethod
     def _call_fingerprint(tool_name: str, arguments: dict[str, Any]) -> str:
         payload = json.dumps({"tool": tool_name, "args": arguments}, sort_keys=True, default=str)
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def get_idempotency_key(self, tool_name: str, arguments: dict[str, Any]) -> str:
         """Return deterministic idempotency key for downstream service propagation."""

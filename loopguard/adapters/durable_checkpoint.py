@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
+import uuid
 from typing import Any, Iterator, Sequence
 
 from langchain_core.runnables import RunnableConfig
@@ -61,6 +63,8 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                 CREATE TABLE IF NOT EXISTS lg_approval_sessions (
                     task_id TEXT PRIMARY KEY,
                     status TEXT NOT NULL,
+                    lease_token TEXT,
+                    lease_expires_at REAL,
                     session_json TEXT NOT NULL
                 )
                 """
@@ -271,15 +275,17 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
 
         return iter(results)
 
-    # Atomic cross-process approval session persistence
+    # Atomic cross-process approval session persistence with lease + fencing token
     def save_session(self, task_id: str, payload: dict[str, Any], status: str = "PENDING_APPROVAL") -> None:
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
-                    "INSERT INTO lg_approval_sessions(task_id, status, session_json) VALUES(?, ?, ?) "
-                    "ON CONFLICT(task_id) DO UPDATE SET status = excluded.status, session_json = excluded.session_json",
+                    "INSERT INTO lg_approval_sessions(task_id, status, lease_token, lease_expires_at, session_json) "
+                    "VALUES(?, ?, NULL, NULL, ?) "
+                    "ON CONFLICT(task_id) DO UPDATE SET status = excluded.status, lease_token = NULL, "
+                    "lease_expires_at = NULL, session_json = excluded.session_json",
                     (task_id, status, json.dumps(payload)),
                 )
                 conn.execute("COMMIT")
@@ -289,47 +295,68 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
             finally:
                 conn.close()
 
-    def claim_session_for_resume(self, task_id: str) -> dict[str, Any] | None:
-        """Atomically transition PENDING_APPROVAL -> RESUMING across processes."""
+    def claim_session_for_resume(
+        self, task_id: str, lease_seconds: float = 30.0
+    ) -> tuple[dict[str, Any], str] | None:
+        """Atomically claim PENDING_APPROVAL (or expired RESUMING) with a fencing lease_token."""
+        now = time.time()
+        lease_token = uuid.uuid4().hex
+        expires_at = now + lease_seconds
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
-                    "SELECT status, session_json FROM lg_approval_sessions WHERE task_id = ?",
+                    "SELECT status, lease_expires_at, session_json FROM lg_approval_sessions WHERE task_id = ?",
                     (task_id,),
                 ).fetchone()
-                if row is None or row[0] != "PENDING_APPROVAL":
+                if row is None:
+                    conn.execute("ROLLBACK")
+                    return None
+                status, cur_exp, sess_json = row
+                can_claim = (status == "PENDING_APPROVAL") or (
+                    status == "RESUMING" and cur_exp is not None and float(cur_exp) < now
+                )
+                if not can_claim:
                     conn.execute("ROLLBACK")
                     return None
                 cur = conn.execute(
-                    "UPDATE lg_approval_sessions SET status = 'RESUMING' "
-                    "WHERE task_id = ? AND status = 'PENDING_APPROVAL'",
-                    (task_id,),
+                    "UPDATE lg_approval_sessions SET status = 'RESUMING', lease_token = ?, lease_expires_at = ? "
+                    "WHERE task_id = ? AND ((status = 'PENDING_APPROVAL') OR (status = 'RESUMING' AND lease_expires_at < ?))",
+                    (lease_token, expires_at, task_id, now),
                 )
                 if cur.rowcount == 0:
                     conn.execute("ROLLBACK")
                     return None
                 conn.execute("COMMIT")
-                return json.loads(row[1])
+                return json.loads(sess_json), lease_token
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
             finally:
                 conn.close()
 
-    def release_session_claim(self, task_id: str) -> None:
-        """Restore PENDING_APPROVAL if a claimed resume failed transiently."""
+    def release_session_claim(self, task_id: str, lease_token: str | None = None) -> bool:
+        """Restore PENDING_APPROVAL only if the caller holds the active fencing lease_token."""
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "UPDATE lg_approval_sessions SET status = 'PENDING_APPROVAL' "
-                    "WHERE task_id = ? AND status = 'RESUMING'",
-                    (task_id,),
-                )
+                if lease_token is not None:
+                    cur = conn.execute(
+                        "UPDATE lg_approval_sessions SET status = 'PENDING_APPROVAL', lease_token = NULL, lease_expires_at = NULL "
+                        "WHERE task_id = ? AND status = 'RESUMING' AND lease_token = ?",
+                        (task_id, lease_token),
+                    )
+                else:
+                    cur = conn.execute(
+                        "UPDATE lg_approval_sessions SET status = 'PENDING_APPROVAL', lease_token = NULL, lease_expires_at = NULL "
+                        "WHERE task_id = ? AND status = 'RESUMING'",
+                        (task_id,),
+                    )
+                changed = cur.rowcount > 0
                 conn.execute("COMMIT")
+                return changed
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
@@ -348,13 +375,21 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
             finally:
                 conn.close()
 
-    def delete_session(self, task_id: str) -> None:
+    def delete_session(self, task_id: str, lease_token: str | None = None) -> bool:
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                conn.execute("DELETE FROM lg_approval_sessions WHERE task_id = ?", (task_id,))
+                if lease_token is not None:
+                    cur = conn.execute(
+                        "DELETE FROM lg_approval_sessions WHERE task_id = ? AND lease_token = ?",
+                        (task_id, lease_token),
+                    )
+                else:
+                    cur = conn.execute("DELETE FROM lg_approval_sessions WHERE task_id = ?", (task_id,))
+                changed = cur.rowcount > 0
                 conn.execute("COMMIT")
+                return changed
             except Exception:
                 conn.execute("ROLLBACK")
                 raise

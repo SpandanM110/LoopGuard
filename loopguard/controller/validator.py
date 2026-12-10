@@ -151,11 +151,12 @@ class PolicyValidator:
                 violations=violations,
             )
 
-        # 6. Destructive action approval guard
+        # 6. Destructive action approval guard (skip if already executed with positive progress)
         if (
             self.config.require_human_approval_for_destructive_actions
             and features.last_risk_level == "destructive"
             and not features.task_completion_signal
+            and not (features.steps_since_progress == 0 and features.progress_trend > 0)
             and parsed.action not in ("ASK_HUMAN", "STOP")
         ):
             violations.append("Destructive action requires human approval")

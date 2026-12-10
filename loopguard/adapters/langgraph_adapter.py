@@ -247,6 +247,8 @@ class LoopGuardLangGraphRunner:
                     "completed": False,
                     "recovery_action": "STOP",
                     "termination_reason": f"uncertain_execution_in_doubt: {exc}",
+                    "human_approved": None,
+                    "approved_call_fingerprint": None,
                 }
 
             if isinstance(raw_res, dict):
@@ -315,6 +317,8 @@ class LoopGuardLangGraphRunner:
                 "trajectory": [event.model_dump(mode="json")],
                 "completed": event.task_completed,
                 "termination_reason": "task_completed" if event.task_completed else state["termination_reason"],
+                "human_approved": None,
+                "approved_call_fingerprint": None,
             }
 
         def features_node(state: AgentState) -> dict[str, Any]:
@@ -633,24 +637,27 @@ class LoopGuardLangGraphRunner:
         approved: bool,
         agent: Any = None,
         tool_executor: Callable[[str, dict[str, Any]], Any] | None = None,
+        lease_seconds: float = 30.0,
     ) -> GenericRunResult:
         """Resume a paused human-approval execution atomically across processes."""
         persisted: dict[str, Any] | None = None
+        lease_token: str | None = None
         if isinstance(self._checkpointer, SQLiteCheckpointSaver):
-            persisted = self._checkpointer.claim_session_for_resume(task_id)
-            if persisted is None:
+            claimed = self._checkpointer.claim_session_for_resume(task_id, lease_seconds=lease_seconds)
+            if claimed is None:
                 existing = self._checkpointer.load_session(task_id)
                 if existing is None:
                     raise KeyError(f"No pending approval session found for task_id='{task_id}'")
                 raise RuntimeError(
                     f"Session '{task_id}' is already claimed or no longer awaiting approval"
                 )
+            persisted, lease_token = claimed
 
         with self._session_lock:
             session = self._sessions.get(task_id)
             if session is None and persisted is not None:
                 if agent is None or tool_executor is None:
-                    self._checkpointer.release_session_claim(task_id)  # type: ignore[union-attr]
+                    self._checkpointer.release_session_claim(task_id, lease_token=lease_token)  # type: ignore[union-attr]
                     raise ValueError(
                         "Reconstructing a durable approval session after restart requires agent and tool_executor"
                     )
@@ -722,19 +729,19 @@ class LoopGuardLangGraphRunner:
             with self._session_lock:
                 session["approval_status"] = "PENDING_APPROVAL"
             if isinstance(self._checkpointer, SQLiteCheckpointSaver):
-                self._checkpointer.release_session_claim(task_id)
+                self._checkpointer.release_session_claim(task_id, lease_token=lease_token)
             raise
 
         if "__interrupt__" in output_state:
             with self._session_lock:
                 session["approval_status"] = "PENDING_APPROVAL"
             if isinstance(self._checkpointer, SQLiteCheckpointSaver):
-                self._checkpointer.release_session_claim(task_id)
+                self._checkpointer.release_session_claim(task_id, lease_token=lease_token)
         else:
             with self._session_lock:
                 self._sessions.pop(task_id, None)
             if isinstance(self._checkpointer, SQLiteCheckpointSaver):
-                self._checkpointer.delete_session(task_id)
+                self._checkpointer.delete_session(task_id, lease_token=lease_token)
 
         return self._finalize_result(output_state, recorder, outcomes, stats, controller)
 
