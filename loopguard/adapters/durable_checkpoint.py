@@ -1,4 +1,4 @@
-"""Lightweight durable SQLite checkpointer and approval session store for LangGraph."""
+"""Durable SQLite checkpointer and atomic approval-session store for LangGraph."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from langgraph.checkpoint.base import (
 
 
 class SQLiteCheckpointSaver(BaseCheckpointSaver):
-    """SQLite-backed LangGraph checkpointer using BaseCheckpointSaver.serde."""
+    """SQLite-backed LangGraph checkpointer with atomic cross-process approval claiming."""
 
     def __init__(self, db_path: str) -> None:
         super().__init__()
@@ -60,43 +60,28 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                 """
                 CREATE TABLE IF NOT EXISTS lg_approval_sessions (
                     task_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
                     session_json TEXT NOT NULL
                 )
                 """
             )
 
     def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(self.db_path, timeout=15.0)
+        return sqlite3.connect(self.db_path, isolation_level=None, timeout=15.0)
 
-    def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
-        thread_id = config["configurable"]["thread_id"]
-        checkpoint_ns = config["configurable"].get("checkpoint_ns", "")
-        checkpoint_id = get_checkpoint_id(config)
-
-        with self._lock, self._connect() as conn:
-            if checkpoint_id:
-                row = conn.execute(
-                    "SELECT checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata "
-                    "FROM lg_checkpoints WHERE thread_id=? AND checkpoint_ns=? AND checkpoint_id=?",
-                    (thread_id, checkpoint_ns, checkpoint_id),
-                ).fetchone()
-            else:
-                row = conn.execute(
-                    "SELECT checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata "
-                    "FROM lg_checkpoints WHERE thread_id=? AND checkpoint_ns=? "
-                    "ORDER BY checkpoint_id DESC LIMIT 1",
-                    (thread_id, checkpoint_ns),
-                ).fetchone()
-
-            if row is None:
-                return None
-
-            cp_id, parent_id, cp_type, cp_blob, meta_blob = row
-            writes_rows = conn.execute(
-                "SELECT task_id, channel, type, value FROM lg_writes "
-                "WHERE thread_id=? AND checkpoint_ns=? AND checkpoint_id=? ORDER BY idx ASC",
-                (thread_id, checkpoint_ns, cp_id),
-            ).fetchall()
+    def _row_to_tuple(
+        self,
+        conn: sqlite3.Connection,
+        thread_id: str,
+        checkpoint_ns: str,
+        row: tuple[Any, ...],
+    ) -> CheckpointTuple:
+        cp_id, parent_id, cp_type, cp_blob, meta_blob = row
+        writes_rows = conn.execute(
+            "SELECT task_id, channel, type, value FROM lg_writes "
+            "WHERE thread_id=? AND checkpoint_ns=? AND checkpoint_id=? ORDER BY idx ASC",
+            (thread_id, checkpoint_ns, cp_id),
+        ).fetchall()
 
         checkpoint = self.serde.loads_typed((cp_type, cp_blob))
         metadata = json.loads(meta_blob.decode("utf-8"))
@@ -130,6 +115,33 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
             pending_writes=pending_writes,
         )
 
+    def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
+        thread_id = config["configurable"]["thread_id"]
+        checkpoint_ns = config["configurable"].get("checkpoint_ns", "")
+        checkpoint_id = get_checkpoint_id(config)
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                if checkpoint_id:
+                    row = conn.execute(
+                        "SELECT checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata "
+                        "FROM lg_checkpoints WHERE thread_id=? AND checkpoint_ns=? AND checkpoint_id=?",
+                        (thread_id, checkpoint_ns, checkpoint_id),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        "SELECT checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata "
+                        "FROM lg_checkpoints WHERE thread_id=? AND checkpoint_ns=? "
+                        "ORDER BY checkpoint_id DESC LIMIT 1",
+                        (thread_id, checkpoint_ns),
+                    ).fetchone()
+                if row is None:
+                    return None
+                return self._row_to_tuple(conn, thread_id, checkpoint_ns, row)
+            finally:
+                conn.close()
+
     def put(
         self,
         config: RunnableConfig,
@@ -144,19 +156,28 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
         cp_type, cp_blob = self.serde.dumps_typed(checkpoint)
         meta_blob = json.dumps(metadata, default=str).encode("utf-8")
 
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO lg_checkpoints
-                (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(thread_id, checkpoint_ns, checkpoint_id) DO UPDATE SET
-                    type=excluded.type,
-                    checkpoint=excluded.checkpoint,
-                    metadata=excluded.metadata
-                """,
-                (thread_id, checkpoint_ns, cp_id, parent_id, cp_type, cp_blob, meta_blob),
-            )
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    INSERT INTO lg_checkpoints
+                    (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(thread_id, checkpoint_ns, checkpoint_id) DO UPDATE SET
+                        type=excluded.type,
+                        checkpoint=excluded.checkpoint,
+                        metadata=excluded.metadata
+                    """,
+                    (thread_id, checkpoint_ns, cp_id, parent_id, cp_type, cp_blob, meta_blob),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
 
         return {
             "configurable": {
@@ -177,17 +198,26 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
         checkpoint_ns = config["configurable"].get("checkpoint_ns", "")
         cp_id = config["configurable"]["checkpoint_id"]
 
-        with self._lock, self._connect() as conn:
-            for idx, (channel, value) in enumerate(writes):
-                v_type, v_blob = self.serde.dumps_typed(value)
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO lg_writes
-                    (thread_id, checkpoint_ns, checkpoint_id, task_id, idx, channel, type, value)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (thread_id, checkpoint_ns, cp_id, task_id, idx, channel, v_type, v_blob),
-                )
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                for idx, (channel, value) in enumerate(writes):
+                    v_type, v_blob = self.serde.dumps_typed(value)
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO lg_writes
+                        (thread_id, checkpoint_ns, checkpoint_id, task_id, idx, channel, type, value)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (thread_id, checkpoint_ns, cp_id, task_id, idx, channel, v_type, v_blob),
+                    )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
 
     def list(
         self,
@@ -197,28 +227,136 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
         before: RunnableConfig | None = None,
         limit: int | None = None,
     ) -> Iterator[CheckpointTuple]:
-        if config is None:
-            return iter([])
-        tup = self.get_tuple(config)
-        return iter([tup] if tup is not None else [])
+        """List checkpoints ordered newest-first, supporting thread/ns, before, metadata filter, and limit."""
+        clauses: list[str] = []
+        params: list[Any] = []
 
-    # Approval session persistence helpers
-    def save_session(self, task_id: str, payload: dict[str, Any]) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                "INSERT INTO lg_approval_sessions(task_id, session_json) VALUES(?, ?) "
-                "ON CONFLICT(task_id) DO UPDATE SET session_json = excluded.session_json",
-                (task_id, json.dumps(payload)),
-            )
+        if config is not None and "configurable" in config:
+            conf = config["configurable"]
+            if "thread_id" in conf:
+                clauses.append("thread_id = ?")
+                params.append(conf["thread_id"])
+            if "checkpoint_ns" in conf:
+                clauses.append("checkpoint_ns = ?")
+                params.append(conf["checkpoint_ns"])
+
+        if before is not None and "configurable" in before:
+            before_id = get_checkpoint_id(before)
+            if before_id:
+                clauses.append("checkpoint_id < ?")
+                params.append(before_id)
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = (
+            "SELECT thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata "
+            f"FROM lg_checkpoints {where_sql} ORDER BY checkpoint_id DESC"
+        )
+
+        results: list[CheckpointTuple] = []
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(sql, params).fetchall()
+                for full_row in rows:
+                    t_id, cp_ns = full_row[0], full_row[1]
+                    tup = self._row_to_tuple(conn, t_id, cp_ns, full_row[2:])
+                    if filter:
+                        if not all(tup.metadata.get(k) == v for k, v in filter.items()):
+                            continue
+                    results.append(tup)
+                    if limit is not None and len(results) >= limit:
+                        break
+            finally:
+                conn.close()
+
+        return iter(results)
+
+    # Atomic cross-process approval session persistence
+    def save_session(self, task_id: str, payload: dict[str, Any], status: str = "PENDING_APPROVAL") -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "INSERT INTO lg_approval_sessions(task_id, status, session_json) VALUES(?, ?, ?) "
+                    "ON CONFLICT(task_id) DO UPDATE SET status = excluded.status, session_json = excluded.session_json",
+                    (task_id, status, json.dumps(payload)),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def claim_session_for_resume(self, task_id: str) -> dict[str, Any] | None:
+        """Atomically transition PENDING_APPROVAL -> RESUMING across processes."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT status, session_json FROM lg_approval_sessions WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                if row is None or row[0] != "PENDING_APPROVAL":
+                    conn.execute("ROLLBACK")
+                    return None
+                cur = conn.execute(
+                    "UPDATE lg_approval_sessions SET status = 'RESUMING' "
+                    "WHERE task_id = ? AND status = 'PENDING_APPROVAL'",
+                    (task_id,),
+                )
+                if cur.rowcount == 0:
+                    conn.execute("ROLLBACK")
+                    return None
+                conn.execute("COMMIT")
+                return json.loads(row[1])
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def release_session_claim(self, task_id: str) -> None:
+        """Restore PENDING_APPROVAL if a claimed resume failed transiently."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "UPDATE lg_approval_sessions SET status = 'PENDING_APPROVAL' "
+                    "WHERE task_id = ? AND status = 'RESUMING'",
+                    (task_id,),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
 
     def load_session(self, task_id: str) -> dict[str, Any] | None:
-        with self._lock, self._connect() as conn:
-            row = conn.execute(
-                "SELECT session_json FROM lg_approval_sessions WHERE task_id = ?",
-                (task_id,),
-            ).fetchone()
-            return json.loads(row[0]) if row is not None else None
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT session_json FROM lg_approval_sessions WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                return json.loads(row[0]) if row is not None else None
+            finally:
+                conn.close()
 
     def delete_session(self, task_id: str) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute("DELETE FROM lg_approval_sessions WHERE task_id = ?", (task_id,))
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DELETE FROM lg_approval_sessions WHERE task_id = ?", (task_id,))
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()

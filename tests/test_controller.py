@@ -79,7 +79,7 @@ def test_safety_controller_catches_policy_exception_and_blocks_duplicate_side_ef
     assert res.approved_decision.action == "STOP"
     assert len(controller.audit_log) == 1
 
-    # Idempotency check for medium/destructive tools
-    assert controller.can_execute_tool("execute_sensitive_action", {"id": "1"}, "destructive") is True
-    controller.record_tool_outcome("execute_sensitive_action", {"id": "1"}, "destructive", error=None)
-    assert controller.can_execute_tool("execute_sensitive_action", {"id": "1"}, "destructive") is False
+    # Atomic idempotency reservation check for medium/destructive tools
+    assert controller.reserve_tool_execution("execute_sensitive_action", {"id": "1"}, "destructive") is True
+    controller.complete_tool_execution("execute_sensitive_action", {"id": "1"}, "destructive", error=None)
+    assert controller.reserve_tool_execution("execute_sensitive_action", {"id": "1"}, "destructive") is False

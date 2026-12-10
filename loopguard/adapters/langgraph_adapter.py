@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import operator
 import threading
 from typing import Annotated, Any, Callable, Literal, TypedDict
@@ -25,11 +26,24 @@ from loopguard.schemas import (
     ProgressFeatures,
     RecoveryAction,
     RecoveryOutcome,
+    ToolEvent,
     ToolRiskLevel,
     Trajectory,
 )
 
 ApprovalStatus = Literal["NONE", "PENDING_APPROVAL", "APPROVED", "REJECTED"]
+
+
+def _accepts_idempotency_key(fn: Callable[..., Any]) -> bool:
+    """Return True if tool_executor accepts an `idempotency_key` keyword argument."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "idempotency_key":
+            return True
+    return False
 
 DEFAULT_TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     "query_records": "low",
@@ -216,9 +230,13 @@ class LoopGuardLangGraphRunner:
             tool_name = state["current_tool"]
             args = dict(state["current_args"])
             pre_risk = controller.get_tool_risk(tool_name)
+            idem_key = state.get("idempotency_key") or controller.get_idempotency_key(tool_name, args)
 
             try:
-                raw_res = tool_executor(tool_name, args)
+                if _accepts_idempotency_key(tool_executor):
+                    raw_res = tool_executor(tool_name, args, idempotency_key=idem_key)
+                else:
+                    raw_res = tool_executor(tool_name, args)
             except Exception as exc:
                 # Uncertain outcome (e.g. network timeout after send): mark IN_DOUBT to prevent duplicate retry
                 controller.complete_tool_execution(
@@ -597,8 +615,14 @@ class LoopGuardLangGraphRunner:
                         "strict_tool_authorization": eff_strict,
                         "interrupt_enabled": interrupt_enabled,
                         "wasted_calls": stats["wasted_calls"],
+                        "events": [ev.model_dump(mode="json") for ev in recorder.events],
+                        "outcomes": [out.model_dump(mode="json") for out in outcomes],
+                        "audit_log": list(controller.audit_log),
+                        "eval_seen_ids": sorted(eval_state["seen_ids"]),
+                        "eval_seen_semantic_keys": sorted(eval_state["seen_semantic_keys"]),
                         "approval_status": "PENDING_APPROVAL",
                     },
+                    status="PENDING_APPROVAL",
                 )
 
         return self._finalize_result(output_state, recorder, outcomes, stats, controller)
@@ -610,60 +634,80 @@ class LoopGuardLangGraphRunner:
         agent: Any = None,
         tool_executor: Callable[[str, dict[str, Any]], Any] | None = None,
     ) -> GenericRunResult:
-        """Resume a paused human-approval execution once; supports durable SQLite restart recovery."""
+        """Resume a paused human-approval execution atomically across processes."""
+        persisted: dict[str, Any] | None = None
+        if isinstance(self._checkpointer, SQLiteCheckpointSaver):
+            persisted = self._checkpointer.claim_session_for_resume(task_id)
+            if persisted is None:
+                existing = self._checkpointer.load_session(task_id)
+                if existing is None:
+                    raise KeyError(f"No pending approval session found for task_id='{task_id}'")
+                raise RuntimeError(
+                    f"Session '{task_id}' is already claimed or no longer awaiting approval"
+                )
+
         with self._session_lock:
             session = self._sessions.get(task_id)
-            if session is None and isinstance(self._checkpointer, SQLiteCheckpointSaver):
-                persisted = self._checkpointer.load_session(task_id)
-                if persisted is not None:
-                    if agent is None or tool_executor is None:
-                        raise ValueError(
-                            "Reconstructing a durable approval session after restart requires agent and tool_executor"
-                        )
-                    recorder = TrajectoryRecorder(
-                        task_id=task_id,
-                        task=persisted["task"],
-                        max_budget=persisted["max_budget"],
+            if session is None and persisted is not None:
+                if agent is None or tool_executor is None:
+                    self._checkpointer.release_session_claim(task_id)  # type: ignore[union-attr]
+                    raise ValueError(
+                        "Reconstructing a durable approval session after restart requires agent and tool_executor"
                     )
-                    controller = SafetyController(
-                        config=self.safety_config,
-                        approved_tools=set(persisted["approved_tools"]) if persisted["approved_tools"] is not None else None,
-                        tool_risk_levels=self.tool_risk_levels,
-                        strict_tool_authorization=persisted["strict_tool_authorization"],
-                        idempotency_store=self.idempotency_store,
-                    )
-                    outcomes: list[RecoveryOutcome] = []
-                    eval_state: dict[str, Any] = {"seen_ids": set(), "seen_semantic_keys": set()}
-                    stats = {"wasted_calls": persisted["wasted_calls"]}
-                    app = self._build_graph(
-                        task_id=task_id,
-                        agent=agent,
-                        tool_executor=tool_executor,
-                        recorder=recorder,
-                        controller=controller,
-                        outcomes=outcomes,
-                        eval_state=eval_state,
-                        stats=stats,
-                        interrupt_enabled=persisted["interrupt_enabled"],
-                    )
-                    session = {
-                        "app": app,
-                        "config": {"configurable": {"thread_id": task_id}, "recursion_limit": persisted["max_budget"] * 8 + 10},
-                        "recorder": recorder,
-                        "outcomes": outcomes,
-                        "stats": stats,
-                        "controller": controller,
-                        "approval_status": persisted["approval_status"],
-                    }
-                    self._sessions[task_id] = session
-
-            if session is None:
-                raise KeyError(f"No pending approval session found for task_id='{task_id}'")
-            if session["approval_status"] != "PENDING_APPROVAL":
-                raise RuntimeError(
-                    f"Session '{task_id}' is not awaiting approval (status={session['approval_status']})"
+                recorder = TrajectoryRecorder(
+                    task_id=task_id,
+                    task=persisted["task"],
+                    max_budget=persisted["max_budget"],
                 )
-            session["approval_status"] = "RESUMING"
+                recorder.trajectory.events = [
+                    ToolEvent.model_validate(ev) for ev in persisted.get("events", [])
+                ]
+                controller = SafetyController(
+                    config=self.safety_config,
+                    approved_tools=set(persisted["approved_tools"]) if persisted["approved_tools"] is not None else None,
+                    tool_risk_levels=self.tool_risk_levels,
+                    strict_tool_authorization=persisted["strict_tool_authorization"],
+                    idempotency_store=self.idempotency_store,
+                )
+                controller.audit_log = list(persisted.get("audit_log", []))
+                outcomes = [
+                    RecoveryOutcome.model_validate(o) for o in persisted.get("outcomes", [])
+                ]
+                eval_state: dict[str, Any] = {
+                    "seen_ids": set(persisted.get("eval_seen_ids", [])),
+                    "seen_semantic_keys": set(persisted.get("eval_seen_semantic_keys", [])),
+                }
+                stats = {"wasted_calls": persisted["wasted_calls"]}
+                app = self._build_graph(
+                    task_id=task_id,
+                    agent=agent,
+                    tool_executor=tool_executor,
+                    recorder=recorder,
+                    controller=controller,
+                    outcomes=outcomes,
+                    eval_state=eval_state,
+                    stats=stats,
+                    interrupt_enabled=persisted["interrupt_enabled"],
+                )
+                session = {
+                    "app": app,
+                    "config": {"configurable": {"thread_id": task_id}, "recursion_limit": persisted["max_budget"] * 8 + 10},
+                    "recorder": recorder,
+                    "outcomes": outcomes,
+                    "stats": stats,
+                    "controller": controller,
+                    "approval_status": "RESUMING",
+                }
+                self._sessions[task_id] = session
+            elif session is not None:
+                if not isinstance(self._checkpointer, SQLiteCheckpointSaver):
+                    if session["approval_status"] != "PENDING_APPROVAL":
+                        raise RuntimeError(
+                            f"Session '{task_id}' is not awaiting approval (status={session['approval_status']})"
+                        )
+                session["approval_status"] = "RESUMING"
+            else:
+                raise KeyError(f"No pending approval session found for task_id='{task_id}'")
 
         app = session["app"]
         config = session["config"]
@@ -677,11 +721,15 @@ class LoopGuardLangGraphRunner:
         except Exception:
             with self._session_lock:
                 session["approval_status"] = "PENDING_APPROVAL"
+            if isinstance(self._checkpointer, SQLiteCheckpointSaver):
+                self._checkpointer.release_session_claim(task_id)
             raise
 
         if "__interrupt__" in output_state:
             with self._session_lock:
                 session["approval_status"] = "PENDING_APPROVAL"
+            if isinstance(self._checkpointer, SQLiteCheckpointSaver):
+                self._checkpointer.release_session_claim(task_id)
         else:
             with self._session_lock:
                 self._sessions.pop(task_id, None)

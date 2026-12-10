@@ -38,18 +38,24 @@ class InMemoryIdempotencyStore:
             self._states[fingerprint] = "IN_FLIGHT"
             return True
 
-    def complete(self, fingerprint: str, succeeded: bool, uncertain: bool = False) -> None:
-        """Mark an in-flight reservation as SUCCEEDED, IN_DOUBT, or FAILED."""
+    def complete(self, fingerprint: str, succeeded: bool, uncertain: bool = False) -> bool:
+        """Mark an IN_FLIGHT reservation as SUCCEEDED, IN_DOUBT, or FAILED (no-op if not IN_FLIGHT)."""
         with self._lock:
+            if self._states.get(fingerprint) != "IN_FLIGHT":
+                return False
             if uncertain:
                 self._states[fingerprint] = "IN_DOUBT"
             else:
                 self._states[fingerprint] = "SUCCEEDED" if succeeded else "FAILED"
+            return True
 
-    def reconcile(self, fingerprint: str, succeeded: bool) -> None:
+    def reconcile(self, fingerprint: str, succeeded: bool) -> bool:
         """Explicitly reconcile an IN_DOUBT operation after external verification."""
         with self._lock:
+            if self._states.get(fingerprint) not in ("IN_DOUBT", "IN_FLIGHT"):
+                return False
             self._states[fingerprint] = "SUCCEEDED" if succeeded else "FAILED"
+            return True
 
     def get_state(self, fingerprint: str) -> IdempotencyState:
         with self._lock:
@@ -99,7 +105,8 @@ class SQLiteIdempotencyStore:
             finally:
                 conn.close()
 
-    def complete(self, fingerprint: str, succeeded: bool, uncertain: bool = False) -> None:
+    def complete(self, fingerprint: str, succeeded: bool, uncertain: bool = False) -> bool:
+        """Transition ONLY from IN_FLIGHT -> SUCCEEDED/IN_DOUBT/FAILED so stale completions cannot overwrite."""
         final_state: IdempotencyState = (
             "IN_DOUBT" if uncertain else ("SUCCEEDED" if succeeded else "FAILED")
         )
@@ -107,12 +114,13 @@ class SQLiteIdempotencyStore:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "INSERT INTO idempotency(fingerprint, state) VALUES(?, ?) "
-                    "ON CONFLICT(fingerprint) DO UPDATE SET state = ?",
-                    (fingerprint, final_state, final_state),
+                cur = conn.execute(
+                    "UPDATE idempotency SET state = ? WHERE fingerprint = ? AND state = 'IN_FLIGHT'",
+                    (final_state, fingerprint),
                 )
+                changed = cur.rowcount > 0
                 conn.execute("COMMIT")
+                return changed
             except Exception:
                 try:
                     conn.execute("ROLLBACK")
@@ -122,9 +130,28 @@ class SQLiteIdempotencyStore:
             finally:
                 conn.close()
 
-    def reconcile(self, fingerprint: str, succeeded: bool) -> None:
+    def reconcile(self, fingerprint: str, succeeded: bool) -> bool:
         """Explicitly reconcile an IN_DOUBT operation after external verification."""
-        self.complete(fingerprint, succeeded=succeeded, uncertain=False)
+        final_state: IdempotencyState = "SUCCEEDED" if succeeded else "FAILED"
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute(
+                    "UPDATE idempotency SET state = ? WHERE fingerprint = ? AND state IN ('IN_DOUBT', 'IN_FLIGHT')",
+                    (final_state, fingerprint),
+                )
+                changed = cur.rowcount > 0
+                conn.execute("COMMIT")
+                return changed
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
 
     def get_state(self, fingerprint: str) -> IdempotencyState:
         with self._lock:
