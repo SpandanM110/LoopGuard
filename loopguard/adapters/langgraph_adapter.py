@@ -34,14 +34,14 @@ from loopguard.schemas import (
 ApprovalStatus = Literal["NONE", "PENDING_APPROVAL", "APPROVED", "REJECTED"]
 
 
-def _accepts_idempotency_key(fn: Callable[..., Any]) -> bool:
-    """Return True if tool_executor accepts an `idempotency_key` keyword argument."""
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    """Return True if tool_executor accepts the named keyword argument."""
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
         return False
     for param in sig.parameters.values():
-        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "idempotency_key":
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == name:
             return True
     return False
 
@@ -268,11 +268,33 @@ class LoopGuardLangGraphRunner:
                     "approved_call_fingerprint": None,
                 }
 
+            exec_kwargs: dict[str, Any] = {}
+            if _accepts_kwarg(tool_executor, "idempotency_key"):
+                exec_kwargs["idempotency_key"] = idem_key
+            if _accepts_kwarg(tool_executor, "fencing_token"):
+                exec_kwargs["fencing_token"] = active_lease_ref[0]
+
+            heartbeat_stop = threading.Event()
+            heartbeat_lost = threading.Event()
+            heartbeat_thread: threading.Thread | None = None
+            if active_lease_ref[0] is not None and isinstance(self._checkpointer, SQLiteCheckpointSaver):
+                interval = max(0.01, float(active_lease_ref[1]) / 3.0)
+
+                def _heartbeat_loop() -> None:
+                    while not heartbeat_stop.wait(interval):
+                        if not _verify_and_renew_lease():
+                            heartbeat_lost.set()
+                            return
+
+                heartbeat_thread = threading.Thread(
+                    target=_heartbeat_loop,
+                    name=f"loopguard-lease-{task_id}",
+                    daemon=True,
+                )
+                heartbeat_thread.start()
+
             try:
-                if _accepts_idempotency_key(tool_executor):
-                    raw_res = tool_executor(tool_name, args, idempotency_key=idem_key)
-                else:
-                    raw_res = tool_executor(tool_name, args)
+                raw_res = tool_executor(tool_name, args, **exec_kwargs)
             except Exception as exc:
                 # Uncertain outcome (e.g. network timeout after send): mark IN_DOUBT to prevent duplicate retry
                 controller.complete_tool_execution(
@@ -286,6 +308,10 @@ class LoopGuardLangGraphRunner:
                     "human_approved": None,
                     "approved_call_fingerprint": None,
                 }
+            finally:
+                heartbeat_stop.set()
+                if heartbeat_thread is not None:
+                    heartbeat_thread.join(timeout=1.0)
 
             if isinstance(raw_res, dict):
                 obs = raw_res.get("observation")
@@ -348,6 +374,17 @@ class LoopGuardLangGraphRunner:
                 risk_level=effective_risk,
             )
 
+            if heartbeat_lost.is_set():
+                recorder.mark_terminated("blocked_stale_lease", completed=False)
+                return {
+                    "tool_call_count": state["tool_call_count"] + 1,
+                    "trajectory": [event.model_dump(mode="json")],
+                    "completed": False,
+                    "termination_reason": "blocked_stale_lease",
+                    "human_approved": None,
+                    "approved_call_fingerprint": None,
+                }
+
             return {
                 "tool_call_count": state["tool_call_count"] + 1,
                 "trajectory": [event.model_dump(mode="json")],
@@ -366,7 +403,7 @@ class LoopGuardLangGraphRunner:
             return {"features": feats.model_dump()}
 
         def policy_node(state: AgentState) -> dict[str, Any]:
-            if state["termination_reason"].startswith("uncertain_"):
+            if state["termination_reason"].startswith("uncertain_") or state["termination_reason"] == "blocked_stale_lease":
                 return {
                     "recovery_action": "STOP",
                     "recovery_reason": state["termination_reason"],

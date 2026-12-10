@@ -595,3 +595,143 @@ def test_long_running_resume_renews_lease_and_prevents_takeover(tmp_path: Path) 
     assert res.approval_status == "APPROVED"
     assert exec_calls == ["execute_sensitive_action", "query_records", "query_records"]
     assert all(claim is None for claim in competitor_claims)
+
+
+def test_single_long_executor_call_heartbeats_lease_and_blocks_takeover(tmp_path: Path) -> None:
+    db_file = str(tmp_path / "single_long_exec.db")
+    exec_calls: list[str] = []
+
+    class _SingleStepAgent:
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "execute_sensitive_action", {"target_id": "acc_single_long"}
+
+        def apply_recovery(
+            self,
+            action: str,
+            suggested_args: dict[str, Any] | None = None,
+            suggested_tool: str | None = None,
+        ) -> None:
+            pass
+
+    def slow_executor(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        exec_calls.append(tool_name)
+        time.sleep(0.45)
+        return {
+            "observation": {"done": True},
+            "progress_delta": 1.0,
+            "task_completed": True,
+            "risk_level": "destructive",
+        }
+
+    runner = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"execute_sensitive_action"},
+        use_human_interrupt=True,
+        durable_db_path=db_file,
+    )
+    paused = runner.run(
+        task_id="single_long_1",
+        task="Single long destructive call",
+        agent=_SingleStepAgent(),
+        tool_executor=slow_executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_single_long"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    assert paused.approval_status == "PENDING_APPROVAL"
+    assert len(exec_calls) == 0
+
+    competitor_claims: list[Any] = []
+
+    def _compete() -> None:
+        saver = SQLiteCheckpointSaver(db_file)
+        for delay in (0.18, 0.16):
+            time.sleep(delay)
+            competitor_claims.append(saver.claim_session_for_resume("single_long_1", lease_seconds=5.0))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        comp_fut = pool.submit(_compete)
+        res = runner.resume(
+            "single_long_1",
+            approved=True,
+            lease_seconds=0.15,
+        )
+        comp_fut.result()
+
+    assert res.trajectory.completed is True
+    assert res.approval_status == "APPROVED"
+    assert exec_calls == ["execute_sensitive_action"]
+    assert all(claim is None for claim in competitor_claims)
+
+
+def test_downstream_fencing_token_and_idempotency_reject_stale_worker(tmp_path: Path) -> None:
+    db_file = str(tmp_path / "downstream_fence.db")
+    seen_fencing_tokens: list[str | None] = []
+    seen_idem_keys: list[str | None] = []
+    downstream_committed: dict[str, str] = {}
+
+    class _Agent:
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "execute_sensitive_action", {"target_id": "acc_fence"}
+
+        def apply_recovery(
+            self,
+            action: str,
+            suggested_args: dict[str, Any] | None = None,
+            suggested_tool: str | None = None,
+        ) -> None:
+            pass
+
+    def fenced_executor(
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+        fencing_token: str | None = None,
+    ) -> dict[str, Any]:
+        seen_fencing_tokens.append(fencing_token)
+        seen_idem_keys.append(idempotency_key)
+        assert idempotency_key is not None
+        assert fencing_token is not None
+        if idempotency_key in downstream_committed:
+            return {
+                "observation": {"deduped": True},
+                "progress_delta": 1.0,
+                "task_completed": True,
+                "risk_level": "destructive",
+            }
+        downstream_committed[idempotency_key] = fencing_token
+        return {
+            "observation": {"committed": True, "fencing_token": fencing_token},
+            "progress_delta": 1.0,
+            "task_completed": True,
+            "risk_level": "destructive",
+        }
+
+    runner = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"execute_sensitive_action"},
+        use_human_interrupt=True,
+        durable_db_path=db_file,
+    )
+    paused = runner.run(
+        task_id="fence_task_1",
+        task="Fenced destructive operation",
+        agent=_Agent(),
+        tool_executor=fenced_executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_fence"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    assert paused.approval_status == "PENDING_APPROVAL"
+
+    res = runner.resume("fence_task_1", approved=True, lease_seconds=5.0)
+    assert res.trajectory.completed is True
+    assert res.approval_status == "APPROVED"
+    assert len(seen_fencing_tokens) == 1
+    assert seen_fencing_tokens[0] is not None
+    assert len(seen_idem_keys) == 1
+    assert seen_idem_keys[0] is not None
+    assert len(downstream_committed) == 1
