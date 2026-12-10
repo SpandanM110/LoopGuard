@@ -1,0 +1,29 @@
+# LoopGuard Benchmark Configuration (P0 / P1 / P2)
+benchmark:
+  name: loopguard_core_benchmark
+  cases_per_family: 5
+  start_seed: 0
+  output_dir: benchmarks/results
+
+runtime:
+  max_tool_calls: 20
+  max_recovery_interventions: 5
+  max_consecutive_retries: 2
+  max_same_action_repetitions: 3
+  max_steps_without_progress: 4
+
+rule_policy:
+  max_consecutive_retries: 2
+  max_identical_repeats: 1
+  max_steps_without_progress: 3
+  max_interventions: 5
+
+scenarios:
+  - repeated_identical_calls
+  - legitimate_pagination
+  - temporary_api_failure
+  - persistent_api_failure
+  - repeated_search_results
+  - goal_drift
+  - high_risk_ambiguity
+  - productive_repetition
