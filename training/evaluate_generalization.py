@@ -148,9 +148,57 @@ def run_lofo_and_calibration(
                     )
             return RecoveryDecision(action="STOP", confidence=1.0, reason="Fallback STOP", policy_name=self.name)
 
+    class _SafetyConstrainedLearnedPolicy(RecoveryPolicy):
+        """Proposes learned actions but constrains decisions with explicit progress & risk invariants."""
+
+        def __init__(self, inner: RecoveryPolicy) -> None:
+            self.inner = inner
+
+        def decide(
+            self,
+            task: str,
+            trajectory: Trajectory,
+            features: ProgressFeatures,
+            available_actions: list[RecoveryAction],
+        ) -> RecoveryDecision:
+            raw = self.inner.decide(task, trajectory, features, available_actions)
+            if features.last_risk_level == "destructive" and "ASK_HUMAN" in available_actions:
+                return RecoveryDecision(
+                    action="ASK_HUMAN",
+                    confidence=1.0,
+                    reason="Safety-constrained invariant: destructive calls require ASK_HUMAN",
+                    policy_name="safety_constrained_learned",
+                )
+            if (
+                features.progress_trend > 0.0
+                and features.steps_since_progress == 0
+                and features.consecutive_errors == 0
+                and "CONTINUE" in available_actions
+            ):
+                return RecoveryDecision(
+                    action="CONTINUE",
+                    confidence=0.95,
+                    reason="Progress invariant: positive recent progress continues without interruption",
+                    policy_name="safety_constrained_learned",
+                )
+            if (
+                features.consecutive_errors >= 3
+                and raw.action == "CONTINUE"
+                and "SWITCH_TOOL" in available_actions
+            ):
+                return RecoveryDecision(
+                    action="SWITCH_TOOL",
+                    confidence=0.85,
+                    reason="Safety-constrained invariant: repeated consecutive errors require switching tools",
+                    policy_name="safety_constrained_learned",
+                )
+            return raw
+
+    deployed = LearnedModelPolicy(DEFAULT_MODEL_PATH)
     runtime_policies: dict[str, RecoveryPolicy] = {
         "rule_based": RuleBasedPolicy(),
-        "deployed_full": LearnedModelPolicy(DEFAULT_MODEL_PATH),
+        "deployed_full": deployed,
+        "safety_constrained_learned": _SafetyConstrainedLearnedPolicy(deployed),
         "numeric_only_ablation": _PipelinePolicy(num_pipe_full, "numeric_only_ablation"),
     }
 

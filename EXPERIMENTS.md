@@ -37,9 +37,9 @@
     - `legitimate_pagination`: `CONTINUE -> RETRY_MODIFIED` (`45/45`).
     - `polling_changing_state`: `CONTINUE -> RETRY_MODIFIED` (`37/37`).
     - `multi_tool_cascading_failure`: `REPLAN -> SWITCH_TOOL` (`15/30`) and `CONTINUE -> RETRY_MODIFIED` (`15/30`, because `REPLAN` only exists in this family).
-- **Runtime Evaluation of Numeric-Only Ablation vs. Rule Baseline & Deployed Full Model (why we did NOT replace the deployed model):**
-  - **60 known-family tasks (`12 families x 5 seeds`):** `deployed_full` (`100.00%` completion, `52` wasted) > `numeric_only_ablation` (`86.67%` completion, `128` wasted) > `rule_based` (`83.33%` completion, `107` wasted).
-  - **40 unseen tool-schema tasks (`unseen_scenarios.py`):** `rule_based` (`50.00%`, `100` wasted), `deployed_full` (`50.00%`, `170` wasted), `numeric_only_ablation` (`50.00%`, `180` wasted).
+- **Runtime Evaluation of Numeric-Only & Safety-Constrained Ablations vs. Rule Baseline & Deployed Full Model (why we retained the deployed model):**
+  - **60 known-family tasks (`12 families x 5 seeds`):** `deployed_full` (`100.00%` completion, `52` wasted) > `safety_constrained_learned` (`91.67%` completion, `87` wasted) > `numeric_only_ablation` (`86.67%` completion, `128` wasted) > `rule_based` (`83.33%` completion, `107` wasted).
+  - **40 unseen tool-schema tasks (`unseen_scenarios.py`):** `rule_based` (`50.00%`, `100` wasted), `deployed_full` (`50.00%`, `170` wasted), `numeric_only_ablation` (`50.00%`, `180` wasted), `safety_constrained_learned` (`25.00%`, `180` wasted — overriding `CONTINUE` at `consecutive_errors >= 3` inside the wrapper re-introduced rule-like brittleness on delayed retry tasks).
 - **Leave-Two-Families-Out (`delayed_recovery_retry` + `polling_changing_state`):** `0/82` (`0.00%`)
 - **Root-Cause Diagnosis:**
   1. TF-IDF n-grams on task wording caused family-phrasing memorization, hurting cross-family transfer, yet numeric trajectory features alone still suffer when an action class (`REPLAN`, `ASK_HUMAN`) or edge case (`polling`, `pagination`) is absent from the remaining training families and slightly degrade runtime completion/efficiency on known families (`86.67%` vs `100%`).

@@ -45,3 +45,13 @@ flowchart TD
    - `SafetyController` wraps inference in exception handling, enforces side-effect idempotency, and logs every decision.
 6. **Outcome Evaluator & Benchmark (`loopguard/evaluation/`)**
    - Measures Task Completion Rate (TCR), Recovery Success Rate (RSR), False Intervention Rate (FIR), and Wasted Call Reduction (WCR).
+
+## Resource Identity & Fencing Integration Contract
+
+Downstream integrations requiring distributed stale-worker rejection and idempotent execution must align on two contracts shared with [`SQLiteCheckpointSaver`](loopguard/adapters/durable_checkpoint.py) and [`DownstreamLedgerService`](examples/external_service_demo.py):
+
+1. **Canonical Resource Scope:** Both LoopGuard (`SQLiteCheckpointSaver.canonical_fencing_scope`) and downstream receivers resolve target identity from `target_id`, `target`, `account_id`, `record_id`, `item_id`, or `resource_id`, yielding `resource:<id>` (or the shared `resource:global` scope when no target identifier is present). Integrations must pass a stable resource identifier for operations that share mutable state.
+2. **Atomic Generation & Fingerprint Enforcement:**
+   - Downstream tools accepting `fencing_token: int` must atomically reject `fencing_token <= highest_generation` for the same resource scope inside their commit transaction.
+   - Downstream tools accepting `idempotency_key: str` must bind the key to a canonical `(tool, resource_id, normalized_args)` fingerprint, deduplicating identical retries while rejecting conflicting reuse.
+3. **Production Mode Defaults:** `LoopGuardLangGraphRunner(..., production_mode=True)` fails closed unless `strict_tool_authorization=True`, non-empty `approved_tools`, `require_tool_arg_schemas=True` with schemas for every approved tool, `use_human_interrupt=True`, `durable_db_path`, `authorized_operators`, and `operator_token_verifier` are all configured.

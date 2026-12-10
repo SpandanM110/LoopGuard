@@ -343,17 +343,35 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
             raise ValueError("lease_seconds must be in (0, 3600]")
 
     @staticmethod
+    def canonical_resource_id(target_or_args: dict[str, Any] | str | None) -> str:
+        """Canonical resource identifier shared by LoopGuard runtime fencing and downstream services."""
+        if isinstance(target_or_args, str):
+            stripped = target_or_args.strip()
+            return stripped if stripped else "global"
+        if isinstance(target_or_args, dict):
+            for key in ("target_id", "target", "account_id", "record_id", "item_id", "resource_id"):
+                val = target_or_args.get(key)
+                if val is not None and str(val).strip() != "":
+                    return str(val).strip()
+        return "global"
+
+    @classmethod
+    def canonical_fencing_scope(cls, target_or_args: dict[str, Any] | str | None) -> str:
+        """Canonical resource/ownership fencing scope (`resource:<id>` or `resource:global`)."""
+        return f"resource:{cls.canonical_resource_id(target_or_args)}"
+
+    @staticmethod
     def _resolve_fencing_scope(
         task_id: str, payload: dict[str, Any], explicit_scope: str | None = None
     ) -> str:
-        """Resolve canonical ownership domain so fencing generations stay monotonic per resource/scope."""
+        """Resolve canonical ownership domain aligned with downstream resource fencing."""
         if explicit_scope:
             return explicit_scope
         if payload.get("fencing_scope"):
             return str(payload["fencing_scope"])
         if payload.get("approved_target"):
-            return f"resource:{payload['approved_target']}"
-        return f"task:{task_id}"
+            return SQLiteCheckpointSaver.canonical_fencing_scope(str(payload["approved_target"]))
+        return "resource:global"
 
     def claim_session_for_resume(
         self, task_id: str, lease_seconds: float = 30.0, fencing_scope: str | None = None

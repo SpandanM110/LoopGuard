@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-10T11:43:22.986411+00:00",
+  "generated_at": "2026-12-10T11:58:20.732525+00:00",
   "confidence_threshold": 0.55,
   "num_families": 12,
   "macro_leave_one_family_out_accuracy": 0.2142,
@@ -155,6 +155,11 @@
       "completion_rate": 1.0,
       "wasted_calls": 52
     },
+    "safety_constrained_learned": {
+      "tasks": 60,
+      "completion_rate": 0.9167,
+      "wasted_calls": 87
+    },
     "numeric_only_ablation": {
       "tasks": 60,
       "completion_rate": 0.8667,
@@ -171,6 +176,11 @@
       "tasks": 40,
       "completion_rate": 0.5,
       "wasted_calls": 170
+    },
+    "safety_constrained_learned": {
+      "tasks": 40,
+      "completion_rate": 0.25,
+      "wasted_calls": 180
     },
     "numeric_only_ablation": {
       "tasks": 40,

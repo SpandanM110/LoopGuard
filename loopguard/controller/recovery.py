@@ -222,8 +222,17 @@ class SafetyController:
                     return False, {}, f"Unexpected arguments: {sorted(extra)}"
             types_map: dict[str, Any] = schema.get("types", {})
             for key, expected_type in types_map.items():
-                if key in arguments and not isinstance(arguments[key], expected_type):
-                    return False, {}, f"Invalid type for argument '{key}'"
+                if key in arguments:
+                    val = arguments[key]
+                    # Reject Python bool->int subtype coercion unless bool is explicitly expected
+                    bool_expected = (
+                        expected_type is bool
+                        or (isinstance(expected_type, tuple) and bool in expected_type)
+                    )
+                    if isinstance(val, bool) and not bool_expected:
+                        return False, {}, f"Invalid type for argument '{key}': bool not accepted as {expected_type}"
+                    if not isinstance(val, expected_type):
+                        return False, {}, f"Invalid type for argument '{key}'"
             return True, dict(arguments), None
         return True, dict(arguments), None
 

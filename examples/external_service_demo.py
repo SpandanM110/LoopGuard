@@ -9,16 +9,13 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from loopguard.adapters.durable_checkpoint import SQLiteCheckpointSaver
 from loopguard.adapters.langgraph_adapter import LoopGuardLangGraphRunner
 from loopguard.policy.rule_policy import RuleBasedPolicy
 
 
 def _canonical_resource_id(args: dict[str, Any]) -> str:
-    for key in ("target_id", "target", "account_id", "record_id", "item_id", "resource_id"):
-        val = args.get(key)
-        if val is not None and str(val) != "":
-            return str(val)
-    return "global"
+    return SQLiteCheckpointSaver.canonical_resource_id(args)
 
 
 def _canonical_request_fingerprint(tool_name: str, resource_id: str, args: dict[str, Any]) -> str:

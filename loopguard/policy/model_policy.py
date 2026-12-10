@@ -69,10 +69,13 @@ class LearnedModelPolicy(RecoveryPolicy):
         if meta_path.exists():
             try:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if not isinstance(meta, dict):
+                    raise ValueError("Metadata JSON must be an object")
                 self.model_version = str(meta.get("model_version", self.model_version))
                 meta_sha256 = meta.get("artifact_sha256")
-            except Exception:
-                pass
+            except Exception as exc:
+                if verify_integrity:
+                    raise ValueError(f"Invalid model metadata at {meta_path}: {exc}") from exc
         target_hash = expected_sha256 or (meta_sha256 if verify_integrity and meta_sha256 is not None else None)
         if target_hash is not None:
             actual_hash = hashlib.sha256(self.model_path.read_bytes()).hexdigest()

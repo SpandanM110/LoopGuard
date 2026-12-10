@@ -149,13 +149,17 @@ class LoopGuardLangGraphRunner:
         idempotency_store: InMemoryIdempotencyStore | SQLiteIdempotencyStore | None = None,
         durable_db_path: str | None = None,
         tool_arg_schemas: dict[str, Any] | None = None,
-        require_tool_arg_schemas: bool = False,
+        require_tool_arg_schemas: bool | None = None,
         strict_arg_types: bool = False,
         approval_ttl_seconds: float | None = 300.0,
         authorized_operators: set[str] | None = None,
         operator_token_verifier: Callable[[str, str | None], bool] | None = None,
         production_mode: bool = False,
     ) -> None:
+        eff_require_schemas = (
+            production_mode if require_tool_arg_schemas is None else require_tool_arg_schemas
+        )
+        schemas_map = tool_arg_schemas or {}
         if production_mode:
             if not strict_tool_authorization or approved_tools is None or len(approved_tools) == 0:
                 raise ValueError("production_mode=True requires strict_tool_authorization=True and approved_tools")
@@ -167,6 +171,13 @@ class LoopGuardLangGraphRunner:
                 raise PermissionError(
                     "production_mode=True requires both authorized_operators and operator_token_verifier"
                 )
+            if not eff_require_schemas:
+                raise ValueError("production_mode=True requires require_tool_arg_schemas=True")
+            missing_schemas = sorted(set(approved_tools) - set(schemas_map.keys()))
+            if missing_schemas:
+                raise ValueError(
+                    f"production_mode=True requires argument schemas for every approved tool; missing: {missing_schemas}"
+                )
         self.policy = policy
         self.safety_config = safety_config or SafetyConfig()
         self.progress_evaluator = progress_evaluator or DeterministicProgressEvaluator()
@@ -177,8 +188,8 @@ class LoopGuardLangGraphRunner:
         self.strict_tool_authorization = strict_tool_authorization
         self.use_human_interrupt = use_human_interrupt
         self.durable_db_path = durable_db_path
-        self.tool_arg_schemas = tool_arg_schemas or {}
-        self.require_tool_arg_schemas = require_tool_arg_schemas
+        self.tool_arg_schemas = schemas_map
+        self.require_tool_arg_schemas = eff_require_schemas
         self.strict_arg_types = strict_arg_types
         self.approval_ttl_seconds = approval_ttl_seconds
         self.authorized_operators = authorized_operators
@@ -989,6 +1000,9 @@ class LoopGuardLangGraphRunner:
                         "approval_expires_at": exp_at,
                         "approved_tool": intr_val.get("tool") if isinstance(intr_val, dict) else None,
                         "approved_target": intr_val.get("target") if isinstance(intr_val, dict) else None,
+                        "fencing_scope": SQLiteCheckpointSaver.canonical_fencing_scope(
+                            intr_val.get("target") if isinstance(intr_val, dict) else None
+                        ),
                         "approved_call_fingerprint": intr_val.get("fingerprint") if isinstance(intr_val, dict) else None,
                     },
                     status="PENDING_APPROVAL",

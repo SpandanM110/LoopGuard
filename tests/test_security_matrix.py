@@ -691,3 +691,252 @@ def test_downstream_crash_and_in_doubt_reconciliation(tmp_path: Path) -> None:
     assert store.reserve(fp) is False
 
 
+def test_production_mode_requires_tool_argument_schemas(tmp_path: Path) -> None:
+    import pytest
+
+    db_file = str(tmp_path / "prod_schema.db")
+    with pytest.raises(ValueError, match="missing: \\['execute_sensitive_action'\\]"):
+        LoopGuardLangGraphRunner(
+            policy=RuleBasedPolicy(),
+            approved_tools={"execute_sensitive_action"},
+            authorized_operators={"alice_admin"},
+            operator_token_verifier=lambda a, t: t == "secret",
+            use_human_interrupt=True,
+            durable_db_path=db_file,
+            production_mode=True,
+        )
+
+    with pytest.raises(ValueError, match="require_tool_arg_schemas=True"):
+        LoopGuardLangGraphRunner(
+            policy=RuleBasedPolicy(),
+            approved_tools={"execute_sensitive_action"},
+            tool_arg_schemas={"execute_sensitive_action": {"required": ["target_id"]}},
+            require_tool_arg_schemas=False,
+            authorized_operators={"alice_admin"},
+            operator_token_verifier=lambda a, t: t == "secret",
+            use_human_interrupt=True,
+            durable_db_path=db_file,
+            production_mode=True,
+        )
+
+
+def test_global_fencing_scope_alignment_when_no_resource_id(tmp_path: Path) -> None:
+    from examples.external_service_demo import DownstreamLedgerService
+    from loopguard.adapters.durable_checkpoint import SQLiteCheckpointSaver
+
+    runtime_db = str(tmp_path / "global_rt.db")
+    ledger = DownstreamLedgerService(tmp_path / "global_ledger.db")
+    saver = SQLiteCheckpointSaver(runtime_db)
+
+    # Two tasks without any resource identifier both resolve to resource:global / global
+    saver.save_session("global_t1", {"task_id": "global_t1"}, status="PENDING_APPROVAL")
+    saver.save_session("global_t2", {"task_id": "global_t2"}, status="PENDING_APPROVAL")
+    _, _, gen1 = saver.claim_session_for_resume("global_t1", lease_seconds=5.0)  # type: ignore[misc]
+    _, _, gen2 = saver.claim_session_for_resume("global_t2", lease_seconds=5.0)  # type: ignore[misc]
+    assert (gen1, gen2) == (1, 2)
+
+    r2 = ledger.execute("run_global_job", {"mode": "fast"}, idempotency_key="g_k2", fencing_token=gen2)
+    assert r2["observation"]["committed"] is True
+    r1 = ledger.execute("run_global_job", {"mode": "slow"}, idempotency_key="g_k1", fencing_token=gen1)
+    assert r1["error"] is not None
+    assert "Stale fencing_token=1 <= 2 for resource 'global'" in r1["error"]
+
+
+def test_full_runner_cross_task_fencing_integration_against_downstream_ledger(tmp_path: Path) -> None:
+    """Full LoopGuardLangGraphRunner.run() + resume() workflow for two tasks on the same resource."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from examples.external_service_demo import DownstreamLedgerService
+
+    runtime_db = str(tmp_path / "full_cross_rt.db")
+    ledger = DownstreamLedgerService(tmp_path / "full_cross_ledger.db")
+
+    task_a_in_flight = threading.Event()
+    task_b_committed = threading.Event()
+
+    class _SharedResourceAgent:
+        def __init__(self, op_tag: str) -> None:
+            self.op_tag = op_tag
+
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "execute_sensitive_action", {"target_id": "acc_shared", "op": self.op_tag}
+
+        def apply_recovery(self, action: str, suggested_args: Any = None, suggested_tool: Any = None) -> None:
+            pass
+
+    def delayed_executor(
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+        fencing_token: int | None = None,
+    ) -> dict[str, Any]:
+        if args.get("op") == "a":
+            task_a_in_flight.set()
+            assert task_b_committed.wait(timeout=5.0)
+        res = ledger.execute(tool_name, args, idempotency_key=idempotency_key, fencing_token=fencing_token)
+        if args.get("op") == "b":
+            task_b_committed.set()
+        return res
+
+    runner = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"execute_sensitive_action"},
+        tool_arg_schemas={"execute_sensitive_action": {"required": ["target_id", "op"], "allowed_keys": ["target_id", "op"]}},
+        authorized_operators={"alice_admin"},
+        operator_token_verifier=lambda actor, tok: actor == "alice_admin" and tok == "prod-tok",
+        production_mode=True,
+        use_human_interrupt=True,
+        durable_db_path=runtime_db,
+    )
+
+    p_a = runner.run(
+        task_id="cross_a",
+        task="Purge shared account (op a)",
+        agent=_SharedResourceAgent("a"),
+        tool_executor=delayed_executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_shared", "op": "a"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    p_b = runner.run(
+        task_id="cross_b",
+        task="Purge shared account (op b)",
+        agent=_SharedResourceAgent("b"),
+        tool_executor=delayed_executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_shared", "op": "b"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    assert p_a.approval_status == "PENDING_APPROVAL"
+    assert p_b.approval_status == "PENDING_APPROVAL"
+
+    runner_a = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"execute_sensitive_action"},
+        tool_arg_schemas={"execute_sensitive_action": {"required": ["target_id", "op"], "allowed_keys": ["target_id", "op"]}},
+        authorized_operators={"alice_admin"},
+        operator_token_verifier=lambda actor, tok: actor == "alice_admin" and tok == "prod-tok",
+        production_mode=True,
+        use_human_interrupt=True,
+        durable_db_path=runtime_db,
+    )
+    runner_b = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"execute_sensitive_action"},
+        tool_arg_schemas={"execute_sensitive_action": {"required": ["target_id", "op"], "allowed_keys": ["target_id", "op"]}},
+        authorized_operators={"alice_admin"},
+        operator_token_verifier=lambda actor, tok: actor == "alice_admin" and tok == "prod-tok",
+        production_mode=True,
+        use_human_interrupt=True,
+        durable_db_path=runtime_db,
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_a = pool.submit(
+            runner_a.resume,
+            "cross_a",
+            True,
+            _SharedResourceAgent("a"),
+            delayed_executor,
+            30.0,
+            "alice_admin",
+            "prod-tok",
+        )
+        assert task_a_in_flight.wait(timeout=5.0)
+        res_b = runner_b.resume(
+            "cross_b",
+            True,
+            _SharedResourceAgent("b"),
+            delayed_executor,
+            30.0,
+            "alice_admin",
+            "prod-tok",
+        )
+        res_a = fut_a.result()
+
+    assert res_b.trajectory.completed is True
+    assert res_b.trajectory.events[-1].observation["fencing_token"] == 2
+    assert res_a.trajectory.completed is False
+    assert res_a.trajectory.events[0].error is not None
+    assert "Stale fencing_token=1 <= 2" in res_a.trajectory.events[0].error
+
+
+def test_dict_schema_rejects_bool_for_int_field() -> None:
+    from loopguard.controller.recovery import SafetyController
+
+    ctrl = SafetyController(
+        tool_arg_schemas={"count_tool": {"required": ["n"], "types": {"n": int}}},
+    )
+    ok_true, _, err_true = ctrl.normalize_and_validate_tool_arguments("count_tool", {"n": True})
+    assert ok_true is False
+    assert err_true is not None and "bool" in err_true
+
+    ok_int, norm_int, err_int = ctrl.normalize_and_validate_tool_arguments("count_tool", {"n": 3})
+    assert ok_int is True and err_int is None and norm_int == {"n": 3}
+
+
+def test_custom_model_path_integrity_missing_and_malformed_metadata(tmp_path: Path) -> None:
+    import pytest
+    import shutil
+    from loopguard.policy.model_policy import DEFAULT_MODEL_PATH
+
+    custom_dir = tmp_path / "custom_model"
+    custom_dir.mkdir()
+    custom_model = custom_dir / "custom.joblib"
+    shutil.copy2(DEFAULT_MODEL_PATH, custom_model)
+
+    # 1. Missing metadata loads when verify_integrity=True and no expected_sha256 is set
+    p_no_meta = LearnedModelPolicy(model_path=custom_model)
+    assert p_no_meta.artifact_sha256
+
+    # 2. Malformed JSON metadata raises ValueError when verify_integrity=True
+    meta_file = custom_dir / "model_metadata.json"
+    meta_file.write_text("{corrupt json", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid model metadata"):
+        LearnedModelPolicy(model_path=custom_model, verify_integrity=True)
+
+    # 3. Mismatched hash in adjacent metadata raises ValueError
+    meta_file.write_text('{"model_version": "9.9.9", "artifact_sha256": "' + ("a" * 64) + '"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="integrity mismatch"):
+        LearnedModelPolicy(model_path=custom_model, verify_integrity=True)
+
+
+def _mp_ledger_worker(args: tuple[str, int, str]) -> dict[str, Any]:
+    import time
+    from examples.external_service_demo import DownstreamLedgerService
+
+    db_path, fencing_gen, idem_key = args
+    if fencing_gen == 1:
+        time.sleep(0.15)
+    ledger = DownstreamLedgerService(db_path)
+    return ledger.execute(
+        "execute_sensitive_action",
+        {"target_id": "acc_mp", "gen": fencing_gen},
+        idempotency_key=idem_key,
+        fencing_token=fencing_gen,
+    )
+
+
+def test_multiprocess_concurrent_downstream_ledger_fencing(tmp_path: Path) -> None:
+    import multiprocessing
+    from examples.external_service_demo import DownstreamLedgerService
+
+    db_file = str(tmp_path / "mp_ledger.db")
+    DownstreamLedgerService(db_file)
+    ctx = multiprocessing.get_context("spawn")
+    with ctx.Pool(processes=2) as pool:
+        results = pool.map(
+            _mp_ledger_worker,
+            [(db_file, 2, "mp_k2"), (db_file, 1, "mp_k1")],
+        )
+    res_gen2, res_gen1 = results
+    assert res_gen2["observation"]["committed"] is True
+    assert res_gen1["error"] is not None
+    assert "Stale fencing_token=1 <= 2" in res_gen1["error"]
+
+
+
