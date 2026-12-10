@@ -15,7 +15,7 @@ def test_health_and_scenarios_endpoints() -> None:
     sc_resp = client.get("/scenarios")
     assert sc_resp.status_code == 200
     body = sc_resp.json()
-    assert len(body["scenario_families"]) == 8
+    assert len(body["scenario_families"]) == 12
     assert "demo_a_repetitive_execution" in body["demo_presets"]
 
 

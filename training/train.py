@@ -58,12 +58,13 @@ def train_model(
     data_dir: str | Path = "data",
     model_out: str | Path = "models/loopguard_policy_v1.joblib",
     metadata_out: str | Path = "models/model_metadata.json",
+    prefix: str = "",
 ) -> dict[str, Any]:
     """Train and save the versioned LoopGuard recovery-policy model."""
     start = time.perf_counter()
     base = Path(data_dir)
-    X_train, y_train = load_jsonl_as_dataframe(base / "train.jsonl")
-    X_val, y_val = load_jsonl_as_dataframe(base / "validation.jsonl")
+    X_train, y_train = load_jsonl_as_dataframe(base / f"{prefix}train.jsonl")
+    X_val, y_val = load_jsonl_as_dataframe(base / f"{prefix}validation.jsonl")
 
     preprocessor = ColumnTransformer(
         transformers=[
@@ -121,8 +122,9 @@ def main() -> None:
     parser.add_argument("--data-dir", type=str, default="data")
     parser.add_argument("--model-out", type=str, default="models/loopguard_policy_v1.joblib")
     parser.add_argument("--metadata-out", type=str, default="models/model_metadata.json")
+    parser.add_argument("--prefix", type=str, default="")
     args = parser.parse_args()
-    train_model(args.data_dir, args.model_out, args.metadata_out)
+    train_model(args.data_dir, args.model_out, args.metadata_out, prefix=args.prefix)
 
 
 if __name__ == "__main__":

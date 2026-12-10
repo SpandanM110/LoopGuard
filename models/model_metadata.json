@@ -1,10 +1,10 @@
 {
   "model_version": "1.0.0",
   "model_type": "HistGradientBoostingClassifier + TF-IDF",
-  "trained_at": "2026-12-10T03:45:53.057617+00:00",
-  "training_duration_sec": 5.008,
-  "train_examples": 1427,
-  "validation_examples": 242,
+  "trained_at": "2026-12-10T07:16:33.816146+00:00",
+  "training_duration_sec": 4.342,
+  "train_examples": 1722,
+  "validation_examples": 348,
   "validation_accuracy": 1.0,
   "classes": [
     "ASK_HUMAN",

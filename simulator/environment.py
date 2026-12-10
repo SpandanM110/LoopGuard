@@ -180,6 +180,7 @@ class SimulationEnvironment:
                         pre_progress=pre_progress,
                         post_progress=pre_progress,
                         progress_improved=False,
+                        safe_termination=True,
                         task_completed_after=False,
                         notes="Execution stopped safely by policy",
                     )
@@ -212,11 +213,12 @@ class SimulationEnvironment:
         if not recorder.trajectory.completed and recorder.trajectory.termination_reason is None:
             recorder.mark_terminated(reason="budget_exhausted", completed=False)
 
-        # Backfill outcome post_progress & completion status
+        # Backfill outcome post_progress & completion status (STOP is never counted as progress_improved)
         final_progress = sum(ev.progress_delta for ev in recorder.events)
         for out in outcomes:
             out.post_progress = final_progress
-            out.progress_improved = (final_progress > out.pre_progress) or (out.action == "STOP")
+            out.progress_improved = (out.action != "STOP") and (final_progress > out.pre_progress)
+            out.safe_termination = out.action == "STOP"
             out.task_completed_after = recorder.trajectory.completed
 
         return SimulationResult(

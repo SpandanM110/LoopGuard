@@ -1,109 +1,125 @@
-"""Evaluate E0 (Rule-Based), E1 (Naive Heuristic), and E2 (Learned Model) on held-out test data."""
+"""Evaluate Rule-Based, Rule-Imitation, Outcome-Supervised, and Adaption LLM policies on held-out tasks."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any
 
+from dotenv import load_dotenv
 from sklearn.metrics import accuracy_score, classification_report
 
 from loopguard.adapters.langgraph_adapter import LoopGuardLangGraphRunner
 from loopguard.evaluation.metrics import compute_benchmark_metrics
+from loopguard.policy.adaption_policy import AdaptionLLMPolicy
 from loopguard.policy.model_policy import LearnedModelPolicy
 from loopguard.policy.rule_policy import RuleBasedPolicy
-from loopguard.schemas import ProgressFeatures
+from loopguard.schemas import ProgressFeatures, Trajectory
 from simulator.scenarios import SCENARIO_FAMILIES, generate_scenario
 from training.train import load_jsonl_as_dataframe
-
-
-def _naive_repetition_detector(feats: ProgressFeatures) -> str:
-    """E1 baseline: naive loop detector without task-level progress awareness."""
-    if feats.remaining_budget <= 0:
-        return "STOP"
-    if feats.repeated_action_count >= 1 or feats.same_tool_different_args_count >= 1:
-        return "RETRY_MODIFIED"
-    if feats.consecutive_errors > 0:
-        return "STOP"
-    return "CONTINUE"
 
 
 def evaluate_held_out(
     data_dir: str | Path = "data",
     model_path: str | Path = "models/loopguard_policy_v1.joblib",
+    imitation_path: str | Path = "models/loopguard_rule_imitation_v1.joblib",
     results_out: str | Path = "benchmarks/results/p1_model_evaluation.json",
+    include_adaption: bool = False,
 ) -> dict[str, Any]:
-    """Compare baselines and learned model on held-out test examples and LangGraph runs."""
+    """Compare Rule-Based, Rule-Imitation, Outcome-Supervised, and optionally Adaption LLM."""
+    load_dotenv()
     test_path = Path(data_dir) / "test.jsonl"
     X_test, y_test = load_jsonl_as_dataframe(test_path)
+    raw_records = [json.loads(l) for l in test_path.read_text(encoding="utf-8").splitlines() if l.strip()]
 
-    raw_records = [json.loads(line) for line in test_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    naive_preds = [_naive_repetition_detector(ProgressFeatures.model_validate(r["features"])) for r in raw_records]
-    naive_acc = float(accuracy_score(y_test, naive_preds))
+    rule_policy = RuleBasedPolicy()
+    rule_preds = [
+        rule_policy.decide(
+            r["task"],
+            Trajectory(task_id=r["task_id"], task=r["task"], max_budget=20),
+            ProgressFeatures.model_validate(r["features"]),
+            r["available_actions"],
+        ).action
+        for r in raw_records
+    ]
+    rule_acc = float(accuracy_score(y_test, rule_preds))
 
-    learned_policy = LearnedModelPolicy(model_path=model_path)
+    imitation_policy = LearnedModelPolicy(model_path=imitation_path)
+    imitation_preds = list(imitation_policy.pipeline.predict(X_test))
+    imitation_acc = float(accuracy_score(y_test, imitation_preds))
+
+    outcome_policy = LearnedModelPolicy(model_path=model_path)
     t0 = time.perf_counter()
-    learned_preds = list(learned_policy.pipeline.predict(X_test))
+    outcome_preds = list(outcome_policy.pipeline.predict(X_test))
     infer_ms = (time.perf_counter() - t0) / max(1, len(X_test)) * 1000.0
-    learned_acc = float(accuracy_score(y_test, learned_preds))
+    outcome_acc = float(accuracy_score(y_test, outcome_preds))
 
-    # End-to-end LangGraph runtime evaluation on held-out seeds (76..92)
+    # End-to-end LangGraph runtime evaluation on held-out seeds (60..69)
     held_out_scenarios = [
         generate_scenario(fam, seed=seed)
         for fam in SCENARIO_FAMILIES
-        for seed in range(76, 86)
+        for seed in range(60, 70)
     ]
 
-    unprotected_runner = LoopGuardLangGraphRunner(policy=None)
-    rule_runner = LoopGuardLangGraphRunner(policy=RuleBasedPolicy())
-    learned_runner = LoopGuardLangGraphRunner(policy=learned_policy)
+    unprot_res = [LoopGuardLangGraphRunner(policy=None).run_scenario(s) for s in held_out_scenarios]
+    rule_res = [LoopGuardLangGraphRunner(policy=rule_policy).run_scenario(s) for s in held_out_scenarios]
+    imit_res = [LoopGuardLangGraphRunner(policy=imitation_policy).run_scenario(s) for s in held_out_scenarios]
+    out_res = [LoopGuardLangGraphRunner(policy=outcome_policy).run_scenario(s) for s in held_out_scenarios]
 
-    unprot_res = [unprotected_runner.run_scenario(s) for s in held_out_scenarios]
-    rule_res = [rule_runner.run_scenario(s) for s in held_out_scenarios]
-    learned_res = [learned_runner.run_scenario(s) for s in held_out_scenarios]
+    unprot_m = compute_benchmark_metrics("unprotected_langgraph", unprot_res)
+    rule_m = compute_benchmark_metrics("rule_based_langgraph", rule_res, baseline_wasted_calls=unprot_m.wasted_tool_calls)
+    imit_m = compute_benchmark_metrics("rule_imitation_langgraph", imit_res, baseline_wasted_calls=unprot_m.wasted_tool_calls)
+    out_m = compute_benchmark_metrics("outcome_supervised_langgraph", out_res, baseline_wasted_calls=unprot_m.wasted_tool_calls)
 
-    unprot_metrics = compute_benchmark_metrics("unprotected_langgraph", unprot_res)
-    rule_metrics = compute_benchmark_metrics(
-        "rule_based_langgraph", rule_res, baseline_wasted_calls=unprot_metrics.wasted_tool_calls
-    )
-    learned_metrics = compute_benchmark_metrics(
-        "adaptive_learned_langgraph", learned_res, baseline_wasted_calls=unprot_metrics.wasted_tool_calls
-    )
-
-    summary = {
+    summary: dict[str, Any] = {
         "held_out_examples": len(y_test),
-        "e1_naive_heuristic_accuracy": round(naive_acc, 4),
-        "e2_learned_model_accuracy": round(learned_acc, 4),
+        "rule_based_accuracy": round(rule_acc, 4),
+        "rule_imitation_accuracy": round(imitation_acc, 4),
+        "outcome_supervised_accuracy": round(outcome_acc, 4),
         "avg_inference_latency_ms": round(infer_ms, 4),
         "langgraph_benchmark": {
-            "unprotected": unprot_metrics.model_dump(),
-            "rule_based": rule_metrics.model_dump(),
-            "adaptive_learned": learned_metrics.model_dump(),
+            "unprotected": unprot_m.model_dump(),
+            "rule_based": rule_m.model_dump(),
+            "rule_imitation": imit_m.model_dump(),
+            "outcome_supervised": out_m.model_dump(),
         },
     }
+
+    if include_adaption and os.environ.get("ADAPTION_API_KEY"):
+        # Evaluate AdaptionLLMPolicy on 1 seed across all 12 scenario families (12 tasks)
+        adaption_scenarios = [generate_scenario(fam, seed=60) for fam in SCENARIO_FAMILIES]
+        adaption_runner = LoopGuardLangGraphRunner(policy=AdaptionLLMPolicy())
+        adapt_res = [adaption_runner.run_scenario(s) for s in adaption_scenarios]
+        unprot_12 = compute_benchmark_metrics("unprotected_12", [LoopGuardLangGraphRunner(policy=None).run_scenario(s) for s in adaption_scenarios])
+        adapt_m = compute_benchmark_metrics("adaption_llm_12", adapt_res, baseline_wasted_calls=unprot_12.wasted_tool_calls)
+        summary["adaption_llm_12_tasks"] = adapt_m.model_dump()
 
     out_path = Path(results_out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
-    print("\n=== Held-Out Test Set Evaluation ===")
-    print(f"Held-out examples: {len(y_test)}")
-    print(f"E1 Naive Loop Detector Accuracy : {naive_acc:.4f}")
-    print(f"E2 Learned Policy Accuracy      : {learned_acc:.4f}")
-    print(f"Avg Inference Latency           : {infer_ms:.4f} ms/example")
-    print("\nLearned Policy Classification Report:")
-    print(classification_report(y_test, learned_preds, zero_division=0))
+    print("\n=== Held-Out Test Set Evaluation (Outcome-Verified Labels) ===")
+    print(f"Held-out examples             : {len(y_test)}")
+    print(f"Rule-Based Accuracy           : {rule_acc:.4f}")
+    print(f"Rule-Imitation Accuracy       : {imitation_acc:.4f}")
+    print(f"Outcome-Supervised Accuracy   : {outcome_acc:.4f}")
+    print(f"Avg Inference Latency         : {infer_ms:.4f} ms/example")
+    print("\nOutcome-Supervised Classification Report:")
+    print(classification_report(y_test, outcome_preds, zero_division=0))
 
-    print("=== LangGraph Held-Out Runtime Benchmark (80 tasks) ===")
+    print(f"=== LangGraph Held-Out Runtime Benchmark ({len(held_out_scenarios)} tasks) ===")
     for label, m in [
-        ("Unprotected", unprot_metrics),
-        ("Rule-Based", rule_metrics),
-        ("Adaptive Learned", learned_metrics),
+        ("Unprotected", unprot_m),
+        ("Rule-Based", rule_m),
+        ("Rule-Imitation", imit_m),
+        ("Outcome-Supervised", out_m),
     ]:
         print(
-            f"  {label:<18} | TCR: {m.task_completion_rate:>6.2f}% | "
+            f"  {label:<20} | TCR: {m.task_completion_rate:>6.2f}% | "
+            f"RSR: {m.recovery_success_rate:>6.2f}% | "
             f"Wasted: {m.wasted_tool_calls:>3} | WCR: {str(m.wasted_call_reduction or '-'):>6}% | "
             f"FIR: {m.false_intervention_rate:>5.2f}%"
         )
@@ -114,9 +130,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Evaluate LoopGuard policies on held-out test data.")
     parser.add_argument("--data-dir", type=str, default="data")
     parser.add_argument("--model-path", type=str, default="models/loopguard_policy_v1.joblib")
+    parser.add_argument("--imitation-path", type=str, default="models/loopguard_rule_imitation_v1.joblib")
     parser.add_argument("--results-out", type=str, default="benchmarks/results/p1_model_evaluation.json")
+    parser.add_argument("--include-adaption", action="store_true")
     args = parser.parse_args()
-    evaluate_held_out(args.data_dir, args.model_path, args.results_out)
+    evaluate_held_out(
+        args.data_dir,
+        args.model_path,
+        args.imitation_path,
+        args.results_out,
+        include_adaption=args.include_adaption,
+    )
 
 
 if __name__ == "__main__":

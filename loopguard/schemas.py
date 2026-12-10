@@ -122,6 +122,19 @@ class RecoveryDecision(BaseModel):
         return _ensure_non_empty(v, "reason")
 
 
+class ProgressEvidence(BaseModel):
+    """Structured task-level progress evidence returned by a ProgressEvaluator."""
+
+    new_records_count: int = Field(default=0, ge=0)
+    new_information_detected: bool = False
+    state_changed: bool = False
+    goal_completed: bool = False
+    semantically_equivalent_to_previous: bool = False
+    uncertainty: float = Field(default=0.0, ge=0.0, le=1.0)
+    progress_delta: float = 0.0
+    rationale: str = ""
+
+
 class RecoveryOutcome(BaseModel):
     """Outcome evaluation for a recovery intervention."""
 
@@ -131,6 +144,7 @@ class RecoveryOutcome(BaseModel):
     pre_progress: float
     post_progress: float
     progress_improved: bool
+    safe_termination: bool = False
     task_completed_after: bool
     wasted_calls_avoided: int = Field(default=0, ge=0)
     notes: str = ""
@@ -149,8 +163,15 @@ class BenchmarkResult(BaseModel):
     completed_tasks: int = Field(..., ge=0)
     task_completion_rate: float = Field(..., ge=0.0, le=100.0)
     attempted_interventions: int = Field(default=0, ge=0)
+    non_stop_interventions: int = Field(default=0, ge=0)
     successful_interventions: int = Field(default=0, ge=0)
     recovery_success_rate: float = Field(default=0.0, ge=0.0, le=100.0)
+    stop_interventions: int = Field(default=0, ge=0)
+    safe_terminations: int = Field(default=0, ge=0)
+    safe_termination_rate: float = Field(default=0.0, le=100.0)
+    intervened_tasks: int = Field(default=0, ge=0)
+    tasks_completed_after_intervention: int = Field(default=0, ge=0)
+    task_completion_after_intervention_rate: float = Field(default=0.0, ge=0.0, le=100.0)
     legitimate_opportunities: int = Field(default=0, ge=0)
     false_interventions: int = Field(default=0, ge=0)
     false_intervention_rate: float = Field(default=0.0, ge=0.0, le=100.0)

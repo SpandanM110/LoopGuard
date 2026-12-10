@@ -1,23 +1,27 @@
-"""Explicit LangGraph StateGraph integration for LoopGuard."""
+"""Scenario-agnostic LangGraph StateGraph integration for LoopGuard."""
 
 from __future__ import annotations
 
 import operator
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, Callable, TypedDict
 
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command, interrupt
+from langgraph.types import interrupt
 
 from loopguard.controller.recovery import SafetyController
 from loopguard.controller.validator import SafetyConfig
 from loopguard.features.extractor import FeatureExtractor
+from loopguard.monitoring.progress import DeterministicProgressEvaluator, ProgressEvaluator
 from loopguard.monitoring.trajectory import TrajectoryRecorder
 from loopguard.policy.interface import RecoveryPolicy
-from loopguard.schemas import ProgressFeatures, RecoveryAction, RecoveryDecision, RecoveryOutcome
-from simulator.environment import SimulationResult
-from simulator.scenarios import ScenarioSpec
-from simulator.tools import MockToolSuite
+from loopguard.schemas import (
+    ProgressFeatures,
+    RecoveryAction,
+    RecoveryOutcome,
+    ToolRiskLevel,
+    Trajectory,
+)
 
 
 class AgentState(TypedDict):
@@ -47,110 +51,137 @@ class AgentState(TypedDict):
     human_approved: bool | None
 
 
+class GenericRunResult:
+    """Scenario-agnostic execution result returned by LoopGuardLangGraphRunner.run()."""
+
+    def __init__(
+        self,
+        trajectory: Trajectory,
+        outcomes: list[RecoveryOutcome],
+        wasted_calls: int,
+        audit_log: list[dict[str, Any]],
+    ) -> None:
+        self.trajectory = trajectory
+        self.outcomes = outcomes
+        self.wasted_calls = wasted_calls
+        self.audit_log = audit_log
+
+
 class LoopGuardLangGraphRunner:
-    """Runs a ScenarioSpec through an explicit LangGraph StateGraph with LoopGuard."""
+    """Scenario-agnostic LangGraph runtime wrapper protecting any agent and tool executor."""
 
     def __init__(
         self,
         policy: RecoveryPolicy | None = None,
         safety_config: SafetyConfig | None = None,
+        progress_evaluator: ProgressEvaluator | None = None,
+        approved_tools: set[str] | None = None,
         use_human_interrupt: bool = False,
     ) -> None:
         self.policy = policy
         self.safety_config = safety_config or SafetyConfig()
+        self.progress_evaluator = progress_evaluator or DeterministicProgressEvaluator()
+        self.approved_tools = approved_tools
         self.use_human_interrupt = use_human_interrupt
         self.feature_extractor = FeatureExtractor()
 
-    def run_scenario(self, scenario: ScenarioSpec) -> SimulationResult:
-        """Execute a scenario via LangGraph StateGraph and return SimulationResult."""
-        tools = MockToolSuite(scenario.tool_config)
-        recorder = TrajectoryRecorder(
-            task_id=scenario.task_id,
-            task=scenario.task,
-            max_budget=scenario.max_budget,
-            scenario_family=scenario.scenario_family,
-            split_group=f"seed_{scenario.seed:03d}",
-        )
-        approved_tools = {
-            "query_records",
-            "search_documents",
-            "unstable_api",
-            "alternative_search",
-            "process_item",
-            "execute_sensitive_action",
-        }
-        controller = SafetyController(config=self.safety_config, approved_tools=approved_tools)
+    def run(
+        self,
+        task_id: str,
+        task: str,
+        agent: Any,
+        tool_executor: Callable[[str, dict[str, Any]], Any],
+        initial_tool: str,
+        initial_args: dict[str, Any],
+        available_actions: list[RecoveryAction],
+        max_budget: int = 20,
+    ) -> GenericRunResult:
+        """Protect an arbitrary agent + tool_executor inside an explicit LangGraph StateGraph."""
+        recorder = TrajectoryRecorder(task_id=task_id, task=task, max_budget=max_budget)
+        controller = SafetyController(config=self.safety_config, approved_tools=self.approved_tools)
         outcomes: list[RecoveryOutcome] = []
-        stats = {
-            "wasted_calls": 0,
-            "false_interventions": 0,
-            "legitimate_opportunities": 0,
-            "step_index": 0,
-        }
+        eval_state: dict[str, Any] = {"seen_ids": set(), "seen_semantic_keys": set()}
+        stats = {"wasted_calls": 0}
 
         def agent_node(state: AgentState) -> dict[str, Any]:
-            stats["step_index"] += 1
-            step_idx = stats["step_index"]
-            tool = state["current_tool"]
-            args = dict(state["current_args"])
-
-            if scenario.scenario_family == "legitimate_pagination":
-                args["page"] = step_idx
-            elif scenario.scenario_family == "productive_repetition":
-                tool = "process_item"
-                args = {"item_id": f"inv_{scenario.seed}_{step_idx}"}
-            elif tool == "query_records" and scenario.scenario_family == "goal_drift":
-                page = int(args.get("page", 1))
-                args["page"] = page
-                next_args = dict(args)
-                next_args["page"] = page + 1
-                return {
-                    "current_tool": tool,
-                    "current_args": args,
-                    "messages": [{"role": "agent", "tool": tool, "args": args}],
-                }
-
+            tool_name, args = agent.next_call(dict(state))
             return {
-                "current_tool": tool,
+                "current_tool": tool_name,
                 "current_args": args,
-                "messages": [{"role": "agent", "tool": tool, "args": args}],
+                "messages": [{"role": "agent", "tool": tool_name, "args": args}],
             }
 
         def execute_tool_node(state: AgentState) -> dict[str, Any]:
             tool_name = state["current_tool"]
             args = dict(state["current_args"])
-            result = tools.execute(tool_name, args)
+            raw_res = tool_executor(tool_name, args)
 
-            if not controller.can_execute_tool(tool_name, args, result.risk_level):
+            # Support either ToolExecutionResult objects or plain dicts
+            if isinstance(raw_res, dict):
+                obs = raw_res.get("observation")
+                obs_summary = str(raw_res.get("observation_summary", ""))
+                err = raw_res.get("error")
+                risk: ToolRiskLevel = raw_res.get("risk_level", "low")
+                res_dict = raw_res
+            else:
+                obs = raw_res.observation
+                obs_summary = raw_res.observation_summary
+                err = raw_res.error
+                risk = raw_res.risk_level
+                res_dict = {
+                    "observation": obs,
+                    "observation_summary": obs_summary,
+                    "error": err,
+                    "progress_delta": raw_res.progress_delta,
+                    "task_completed": raw_res.task_completed,
+                    "state_changed": getattr(raw_res, "state_changed", False),
+                }
+
+            if not controller.can_execute_tool(tool_name, args, risk):
                 return {
                     "completed": True,
                     "termination_reason": "blocked_duplicate_side_effect",
                     "messages": [{"role": "system", "content": "Blocked duplicate side-effecting call"}],
                 }
 
-            controller.record_tool_outcome(tool_name, args, result.risk_level, result.error)
-            if result.error is not None or result.progress_delta <= 0.0:
+            controller.record_tool_outcome(tool_name, args, risk, err)
+
+            evidence = self.progress_evaluator.evaluate(
+                task=state["task"],
+                previous_state=eval_state,
+                tool_result=res_dict,
+            )
+            # Update evaluator state from observed items
+            if isinstance(obs, dict):
+                for key in ("records", "results"):
+                    for item in obs.get(key, []) or []:
+                        if isinstance(item, dict):
+                            item_id = str(item.get("id") or item.get("doc_id") or "")
+                            if item_id and not item_id.startswith(("stub_", "stale_")):
+                                eval_state["seen_ids"].add(item_id)
+                if obs.get("processed") and obs.get("item_id"):
+                    eval_state["seen_ids"].add(str(obs["item_id"]))
+                if hasattr(self.progress_evaluator, "_semantic_signature"):
+                    eval_state["seen_semantic_keys"].add(
+                        self.progress_evaluator._semantic_signature(obs)
+                    )
+
+            if err is not None or (evidence.progress_delta <= 0.0 and not evidence.state_changed):
                 stats["wasted_calls"] += 1
 
             event = recorder.record_step(
-                tool_name=result.tool_name,
-                arguments=result.arguments,
-                observation=result.observation,
-                observation_summary=result.observation_summary,
-                error=result.error,
-                progress_delta=result.progress_delta,
-                task_completed=result.task_completed,
+                tool_name=tool_name,
+                arguments=args,
+                observation=obs,
+                observation_summary=obs_summary,
+                error=err,
+                progress_delta=evidence.progress_delta,
+                task_completed=evidence.goal_completed,
                 graph_node="execute_tool",
-                risk_level=result.risk_level,
+                risk_level=risk,
             )
 
-            # Advance pagination state for goal_drift after recovery to query_records
-            updated_args = dict(args)
-            if tool_name == "query_records" and scenario.scenario_family == "goal_drift":
-                updated_args["page"] = int(args.get("page", 1)) + 1
-
             return {
-                "current_args": updated_args,
                 "tool_call_count": state["tool_call_count"] + 1,
                 "trajectory": [event.model_dump(mode="json")],
                 "completed": event.task_completed,
@@ -185,9 +216,6 @@ class LoopGuardLangGraphRunner:
                     "recovery_confidence": 1.0,
                 }
 
-            if scenario.is_legitimate_repetition:
-                stats["legitimate_opportunities"] += 1
-
             feats = ProgressFeatures.model_validate(state["features"])
             val_result = controller.evaluate_policy_safely(
                 policy=self.policy,
@@ -204,18 +232,16 @@ class LoopGuardLangGraphRunner:
                     decision=decision,
                     executed=True,
                 )
-                if scenario.is_legitimate_repetition:
-                    stats["false_interventions"] += 1
-
                 pre_progress = sum(ev.progress_delta for ev in recorder.events)
                 outcomes.append(
                     RecoveryOutcome(
-                        task_id=scenario.task_id,
+                        task_id=task_id,
                         step=len(recorder.events),
                         action=decision.action,
                         pre_progress=pre_progress,
                         post_progress=pre_progress,
-                        progress_improved=decision.action == "STOP",
+                        progress_improved=False,
+                        safe_termination=(decision.action == "STOP"),
                         task_completed_after=False,
                         notes=decision.reason,
                     )
@@ -229,43 +255,25 @@ class LoopGuardLangGraphRunner:
             }
 
         def retry_modified_node(state: AgentState) -> dict[str, Any]:
-            args = dict(state["current_args"])
-            tool = state["current_tool"]
-            if tool == "query_records":
-                args["page"] = int(args.get("page", 1)) + 1
-            elif tool == "search_documents":
-                args["query"] = scenario.modified_query or f"{args.get('query', '')} detailed"
-            return {"current_args": args}
+            agent.apply_recovery("RETRY_MODIFIED")
+            return {}
 
         def switch_tool_node(state: AgentState) -> dict[str, Any]:
-            alt_tool = scenario.alternative_tool or "alternative_search"
-            alt_args = dict(scenario.alternative_arguments or {"query": scenario.task, "alternate_source": "archive_index"})
-            return {
-                "current_tool": alt_tool,
-                "current_args": alt_args,
-                "tool_switch_count": state["tool_switch_count"] + 1,
-            }
+            agent.apply_recovery("SWITCH_TOOL")
+            return {"tool_switch_count": state["tool_switch_count"] + 1}
 
         def replan_node(state: AgentState) -> dict[str, Any]:
-            if scenario.replan_tool:
-                return {
-                    "current_tool": scenario.replan_tool,
-                    "current_args": dict(scenario.replan_arguments or {}),
-                }
-            return {
-                "current_tool": "alternative_search",
-                "current_args": {"query": scenario.task, "alternate_source": "archive_index"},
-            }
+            agent.apply_recovery("REPLAN")
+            return {}
 
         def ask_human_node(state: AgentState) -> dict[str, Any]:
             if self.use_human_interrupt:
                 approved = interrupt({"task": state["task"], "tool": state["current_tool"], "args": state["current_args"]})
             else:
                 approved = True
-            args = dict(state["current_args"])
-            if approved and state["current_tool"] == "execute_sensitive_action":
-                args["confirmed"] = True
-            return {"human_approved": bool(approved), "current_args": args}
+            if approved:
+                agent.apply_recovery("ASK_HUMAN")
+            return {"human_approved": bool(approved)}
 
         def stop_node(state: AgentState) -> dict[str, Any]:
             if not state["completed"] and not recorder.trajectory.termination_reason:
@@ -275,7 +283,6 @@ class LoopGuardLangGraphRunner:
         def route_after_policy(state: AgentState) -> str:
             if state["completed"]:
                 return "stop"
-            action = state["recovery_action"]
             mapping = {
                 "CONTINUE": "agent",
                 "RETRY_MODIFIED": "retry_modified",
@@ -284,7 +291,7 @@ class LoopGuardLangGraphRunner:
                 "ASK_HUMAN": "ask_human",
                 "STOP": "stop",
             }
-            return mapping.get(action, "stop")
+            return mapping.get(state["recovery_action"], "stop")
 
         graph = StateGraph(AgentState)
         graph.add_node("agent", agent_node)
@@ -321,8 +328,8 @@ class LoopGuardLangGraphRunner:
 
         app = graph.compile(checkpointer=MemorySaver())
         initial_state: AgentState = {
-            "task_id": scenario.task_id,
-            "task": scenario.task,
+            "task_id": task_id,
+            "task": task,
             "messages": [],
             "trajectory": [],
             "features": {},
@@ -332,29 +339,61 @@ class LoopGuardLangGraphRunner:
             "intervention_count": 0,
             "tool_call_count": 0,
             "tool_switch_count": 0,
-            "current_tool": scenario.initial_tool,
-            "current_args": dict(scenario.initial_arguments),
-            "available_actions": list(scenario.available_actions),
-            "max_budget": scenario.max_budget,
+            "current_tool": initial_tool,
+            "current_args": dict(initial_args),
+            "available_actions": list(available_actions),
+            "max_budget": max_budget,
             "completed": False,
             "termination_reason": "",
             "human_approved": None,
         }
 
-        config = {"configurable": {"thread_id": scenario.task_id}, "recursion_limit": scenario.max_budget * 8 + 10}
+        config = {"configurable": {"thread_id": task_id}, "recursion_limit": max_budget * 8 + 10}
         app.invoke(initial_state, config=config)
 
         final_progress = sum(ev.progress_delta for ev in recorder.events)
         for out in outcomes:
             out.post_progress = final_progress
-            out.progress_improved = (final_progress > out.pre_progress) or (out.action == "STOP")
+            out.progress_improved = (out.action != "STOP") and (final_progress > out.pre_progress)
+            out.safe_termination = out.action == "STOP"
             out.task_completed_after = recorder.trajectory.completed
 
-        return SimulationResult(
-            scenario=scenario,
+        return GenericRunResult(
             trajectory=recorder.trajectory,
             outcomes=outcomes,
             wasted_calls=stats["wasted_calls"],
-            false_interventions=stats["false_interventions"],
-            legitimate_opportunities=stats["legitimate_opportunities"],
+            audit_log=controller.audit_log,
+        )
+
+    def run_scenario(self, scenario: Any) -> Any:
+        """Convenience bridge for running a ScenarioSpec via ScriptedScenarioAgent."""
+        from simulator.agents import ScriptedScenarioAgent
+        from simulator.environment import SimulationResult
+        from simulator.tools import MockToolSuite
+
+        tools = MockToolSuite(scenario.tool_config)
+        agent = ScriptedScenarioAgent(scenario)
+        generic = self.run(
+            task_id=scenario.task_id,
+            task=scenario.task,
+            agent=agent,
+            tool_executor=tools.execute,
+            initial_tool=scenario.initial_tool,
+            initial_args=scenario.initial_arguments,
+            available_actions=list(scenario.available_actions),
+            max_budget=scenario.max_budget,
+        )
+        generic.trajectory.scenario_family = scenario.scenario_family
+        generic.trajectory.split_group = f"seed_{scenario.seed:03d}"
+
+        legit_opps = len(generic.trajectory.events) if scenario.is_legitimate_repetition else 0
+        false_ints = len(generic.outcomes) if scenario.is_legitimate_repetition else 0
+
+        return SimulationResult(
+            scenario=scenario,
+            trajectory=generic.trajectory,
+            outcomes=generic.outcomes,
+            wasted_calls=generic.wasted_calls,
+            false_interventions=false_ints,
+            legitimate_opportunities=legit_opps,
         )

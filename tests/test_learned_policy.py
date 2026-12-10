@@ -31,6 +31,6 @@ def test_learned_model_policy_runs_all_eight_held_out_scenarios_in_langgraph() -
     scenarios = [generate_scenario(fam, seed=90) for fam in SCENARIO_FAMILIES]
 
     results = [runner.run_scenario(s) for s in scenarios]
-    assert len(results) == 8
+    assert len(results) == 12
     assert all(r.trajectory.completed for r in results)
     assert sum(r.false_interventions for r in results) == 0

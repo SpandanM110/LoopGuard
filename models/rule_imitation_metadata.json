@@ -1,0 +1,18 @@
+{
+  "model_version": "1.0.0",
+  "model_type": "HistGradientBoostingClassifier + TF-IDF",
+  "trained_at": "2026-12-10T07:16:21.711376+00:00",
+  "training_duration_sec": 4.812,
+  "train_examples": 1722,
+  "validation_examples": 348,
+  "validation_accuracy": 1.0,
+  "classes": [
+    "ASK_HUMAN",
+    "CONTINUE",
+    "REPLAN",
+    "RETRY_MODIFIED",
+    "STOP",
+    "SWITCH_TOOL"
+  ],
+  "artifact_path": "models\\loopguard_rule_imitation_v1.joblib"
+}

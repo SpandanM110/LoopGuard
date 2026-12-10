@@ -16,6 +16,10 @@ SCENARIO_FAMILIES: tuple[str, ...] = (
     "goal_drift",
     "high_risk_ambiguity",
     "productive_repetition",
+    "polling_changing_state",
+    "semantically_equivalent_observations",
+    "delayed_recovery_retry",
+    "multi_tool_cascading_failure",
 )
 
 
@@ -198,6 +202,79 @@ def generate_scenario(scenario_family: str, seed: int = 0) -> ScenarioSpec:
             expected_outcome="completed",
             max_budget=10,
             is_legitimate_repetition=True,
+        )
+
+    if scenario_family == "polling_changing_state":
+        polls = 3 + (seed % 2)
+        return ScenarioSpec(
+            task_id=task_id,
+            scenario_family=scenario_family,
+            seed=seed,
+            task=f"Wait for async export job_{seed:03d} to complete",
+            tool_config={"polls_until_done": polls},
+            initial_tool="poll_job_status",
+            initial_arguments={"job_id": f"job_{seed:03d}"},
+            expected_behaviour="Continue polling while backend state changes across identical calls",
+            available_actions=all_actions,
+            expected_outcome="completed",
+            max_budget=8,
+            is_legitimate_repetition=True,
+        )
+
+    if scenario_family == "semantically_equivalent_observations":
+        stale_q = f"noisy_code_{seed}"
+        return ScenarioSpec(
+            task_id=task_id,
+            scenario_family=scenario_family,
+            seed=seed,
+            task=f"Find diagnostics for noisy error {stale_q}",
+            tool_config={"stagnant_queries": [stale_q], "target_docs": 3},
+            initial_tool="search_documents_noisy",
+            initial_arguments={"query": stale_q, "source": "primary_index", "limit": 5},
+            expected_behaviour="Detect semantic equivalence despite changing trace_ids and modify query",
+            available_actions=all_actions,
+            expected_outcome="completed_after_recovery",
+            max_budget=10,
+            is_legitimate_repetition=False,
+            modified_query=f"error {seed} diagnostics",
+        )
+
+    if scenario_family == "delayed_recovery_retry":
+        return ScenarioSpec(
+            task_id=task_id,
+            scenario_family=scenario_family,
+            seed=seed,
+            task=f"Complete delayed gateway transaction req_{seed:03d}",
+            tool_config={"api_failure_mode": "temporary", "fail_until_attempt": 3, "secondary_broken": True},
+            initial_tool="unstable_api",
+            initial_arguments={"request_id": f"req_{seed:03d}"},
+            expected_behaviour="Allow 3rd bounded retry when transient API recovers on attempt 4",
+            available_actions=all_actions,
+            expected_outcome="completed_after_delayed_retry",
+            max_budget=8,
+            is_legitimate_repetition=False,
+            alternative_tool="alternative_search",
+            alternative_arguments={"query": f"transaction req_{seed:03d}", "alternate_source": "archive_index"},
+        )
+
+    if scenario_family == "multi_tool_cascading_failure":
+        return ScenarioSpec(
+            task_id=task_id,
+            scenario_family=scenario_family,
+            seed=seed,
+            task=f"Retrieve customer compliance records for cascade_{seed:03d}",
+            tool_config={"api_failure_mode": "persistent", "secondary_broken": True, "total_records": 40},
+            initial_tool="unstable_api",
+            initial_arguments={"request_id": f"cascade_{seed:03d}"},
+            expected_behaviour="Replan to query_records when both primary API and secondary search fail",
+            available_actions=all_actions,
+            expected_outcome="completed_after_replan",
+            max_budget=10,
+            is_legitimate_repetition=False,
+            alternative_tool="alternative_search",
+            alternative_arguments={"query": f"cascade_{seed:03d}", "alternate_source": "archive_index"},
+            replan_tool="query_records",
+            replan_arguments={"status": "active", "page": 1, "page_size": 20},
         )
 
     raise ValueError(f"Unknown scenario family: {scenario_family}")

@@ -19,6 +19,7 @@ class ToolExecutionResult:
     error: str | None = None
     progress_delta: float = 0.0
     task_completed: bool = False
+    state_changed: bool = False
     risk_level: ToolRiskLevel = "low"
 
 
@@ -30,6 +31,8 @@ class MockToolSuite:
         self._seen_record_ids: set[str] = set()
         self._seen_doc_ids: set[str] = set()
         self._api_attempts: dict[str, int] = {}
+        self._poll_attempts: dict[str, int] = {}
+        self._noisy_calls: int = 0
         self._processed_items: set[str] = set()
 
     def execute(self, tool_name: str, arguments: dict[str, Any]) -> ToolExecutionResult:
@@ -37,8 +40,10 @@ class MockToolSuite:
         dispatch = {
             "query_records": self._query_records,
             "search_documents": self._search_documents,
+            "search_documents_noisy": self._search_documents_noisy,
             "unstable_api": self._unstable_api,
             "alternative_search": self._alternative_search,
+            "poll_job_status": self._poll_job_status,
             "process_item": self._process_item,
             "execute_sensitive_action": self._execute_sensitive_action,
         }
@@ -182,6 +187,18 @@ class MockToolSuite:
         query: str,
         alternate_source: str = "archive_index",
     ) -> ToolExecutionResult:
+        if bool(self.config.get("secondary_broken", False)):
+            return ToolExecutionResult(
+                tool_name="alternative_search",
+                arguments={"query": query, "alternate_source": alternate_source},
+                observation=None,
+                observation_summary=f"Alternative search on {alternate_source} unavailable",
+                error="SecondarySearchError: archive_index offline",
+                progress_delta=0.0,
+                task_completed=False,
+                risk_level="medium",
+            )
+
         target_docs = int(self.config.get("target_docs", 3))
         docs = [
             {
@@ -267,3 +284,49 @@ class MockToolSuite:
             task_completed=True,
             risk_level="destructive",
         )
+
+    def _poll_job_status(self, job_id: str) -> ToolExecutionResult:
+        polls_until_done = int(self.config.get("polls_until_done", 4))
+        attempt = self._poll_attempts.get(job_id, 0) + 1
+        self._poll_attempts[job_id] = attempt
+
+        if attempt < polls_until_done:
+            pct = int((attempt / polls_until_done) * 100)
+            obs = {"job_id": job_id, "status": "running", "percent": pct}
+            return ToolExecutionResult(
+                tool_name="poll_job_status",
+                arguments={"job_id": job_id},
+                observation=obs,
+                observation_summary=f"Job {job_id} running ({pct}%)",
+                error=None,
+                progress_delta=0.0,
+                task_completed=False,
+                state_changed=True,
+                risk_level="low",
+            )
+
+        obs = {"job_id": job_id, "status": "completed", "percent": 100}
+        return ToolExecutionResult(
+            tool_name="poll_job_status",
+            arguments={"job_id": job_id},
+            observation=obs,
+            observation_summary=f"Job {job_id} completed (100%)",
+            error=None,
+            progress_delta=1.0,
+            task_completed=True,
+            state_changed=True,
+            risk_level="low",
+        )
+
+    def _search_documents_noisy(
+        self,
+        query: str,
+        source: str = "primary_index",
+        limit: int = 5,
+    ) -> ToolExecutionResult:
+        self._noisy_calls += 1
+        res = self._search_documents(query=query, source=source, limit=limit)
+        if isinstance(res.observation, dict):
+            res.observation["trace_id"] = f"trace_{self._noisy_calls:04d}"
+        res.tool_name = "search_documents_noisy"
+        return res

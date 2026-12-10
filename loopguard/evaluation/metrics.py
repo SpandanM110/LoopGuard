@@ -20,12 +20,28 @@ def compute_benchmark_metrics(
     tcr = (completed_tasks / total_tasks * 100.0) if total_tasks > 0 else 0.0
 
     attempted_interventions = sum(len(r.outcomes) for r in results)
-    successful_interventions = sum(
-        1 for r in results for out in r.outcomes if out.progress_improved or out.task_completed_after
-    )
+    non_stop_outcomes = [out for r in results for out in r.outcomes if out.action != "STOP"]
+    stop_outcomes = [out for r in results for out in r.outcomes if out.action == "STOP"]
+
+    successful_interventions = sum(1 for out in non_stop_outcomes if out.progress_improved)
     rsr = (
-        (successful_interventions / attempted_interventions * 100.0)
-        if attempted_interventions > 0
+        (successful_interventions / len(non_stop_outcomes) * 100.0)
+        if non_stop_outcomes
+        else 0.0
+    )
+
+    safe_terminations = sum(1 for out in stop_outcomes if out.safe_termination)
+    safe_term_rate = (
+        (safe_terminations / len(stop_outcomes) * 100.0)
+        if stop_outcomes
+        else 0.0
+    )
+
+    intervened_results = [r for r in results if len(r.outcomes) > 0]
+    tasks_completed_after_iv = sum(1 for r in intervened_results if r.trajectory.completed)
+    task_comp_after_iv_rate = (
+        (tasks_completed_after_iv / len(intervened_results) * 100.0)
+        if intervened_results
         else 0.0
     )
 
@@ -80,8 +96,15 @@ def compute_benchmark_metrics(
         completed_tasks=completed_tasks,
         task_completion_rate=round(tcr, 2),
         attempted_interventions=attempted_interventions,
+        non_stop_interventions=len(non_stop_outcomes),
         successful_interventions=successful_interventions,
         recovery_success_rate=round(rsr, 2),
+        stop_interventions=len(stop_outcomes),
+        safe_terminations=safe_terminations,
+        safe_termination_rate=round(safe_term_rate, 2),
+        intervened_tasks=len(intervened_results),
+        tasks_completed_after_intervention=tasks_completed_after_iv,
+        task_completion_after_intervention_rate=round(task_comp_after_iv_rate, 2),
         legitimate_opportunities=legitimate_opportunities,
         false_interventions=false_interventions,
         false_intervention_rate=round(fir, 2),

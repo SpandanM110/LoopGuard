@@ -64,7 +64,7 @@ flowchart TD
 
 ## Scenario Families
 
-The deterministic simulator ([`simulator/scenarios.py`](simulator/scenarios.py)) models eight execution patterns:
+The deterministic simulator ([`simulator/scenarios.py`](simulator/scenarios.py)) models **12 execution patterns** (8 core + 4 hard scenarios where static rules fail):
 
 1. `repeated_identical_calls` — Same tool, same arguments, zero progress → `RETRY_MODIFIED`
 2. `legitimate_pagination` — Same tool advancing through pages → `CONTINUE`
@@ -74,6 +74,10 @@ The deterministic simulator ([`simulator/scenarios.py`](simulator/scenarios.py))
 6. `goal_drift` — Actions misaligned with task objective → `REPLAN`
 7. `high_risk_ambiguity` — Destructive or irreversible operation → `ASK_HUMAN`
 8. `productive_repetition` — Same tool processing distinct items → `CONTINUE`
+9. `polling_changing_state` — Identical poll args with changing backend state → `CONTINUE` (rules falsely intervene)
+10. `semantically_equivalent_observations` — Volatile `trace_id`s hiding stale docs → `RETRY_MODIFIED` via `ProgressEvaluator`
+11. `delayed_recovery_retry` — Transient API needing 3 retries → `CONTINUE` (rules give up at 2)
+12. `multi_tool_cascading_failure` — Both primary and alternative tools fail → `REPLAN` (rules hit `STOP`)
 
 ---
 
@@ -156,31 +160,25 @@ Evaluated using [`benchmarks/benchmark_config.yaml`](benchmarks/benchmark_config
 | Recovery Success Rate (RSR) | — | **100.00%** |
 | False Intervention Rate (FIR) | — | **0.00%** |
 
-### P1 Held-Out Evaluation & LangGraph Runtime Benchmark (80 tasks, seeds 76–85)
+### Held-Out Evaluation (517 outcome-verified examples & 120 LangGraph tasks)
 
-- **Held-out classification (377 examples, zero seed overlap):**
-  - E1 Naive Loop Detector: **45.62%** accuracy
-  - E1-LLM Zero-Shot `AdaptionLLMPolicy` (`gemma-4-26b-a4b-it`, 18-example stratified sample): **61.11%** accuracy (**0.97 s/example**)
-  - E2 Learned Policy (`HistGradientBoostingClassifier + TF-IDF`): **100.00%** accuracy (**0.39 ms/example** average inference latency)
-  - E3 Adaption AutoScientist SFT (`Qwen/Qwen3.5-2B`, 1,427 examples): **succeeded** (`3/3` iterations, `best_win_rate: 0.564`; metadata in [`models/adaption_run.json`](models/adaption_run.json))
-- **End-to-end LangGraph `StateGraph` execution (with `SafetyController` & `MemorySaver`):**
+- **Held-out classification (517 examples, zero seed overlap):**
+  - Rule-Based (`E0`) & Rule-Imitation (`E1`): **89.94%** accuracy (**16.42%** FIR on legitimate repetition)
+  - Outcome-Supervised (`E2`): **100.00%** accuracy (**0.00%** FIR, **0.09 ms/example** average latency)
+  - Hosted `AdaptionLLMPolicy` (`gemma-4-26b-a4b-it`, 12 tasks across 12 families): **83.33%** TCR, **0.00%** FIR
+  - Adaption AutoScientist SFT (`Qwen/Qwen3.5-2B`, 1,427 rows): **succeeded** (`3/3` iterations, `best_win_rate: 0.564`; metadata in [`models/adaption_run.json`](models/adaption_run.json))
 
-| Metric | Unprotected | Rule-Based | Adaptive Learned |
-|---|---:|---:|---:|
-| Task Completion Rate (TCR) | 37.50% | **100.00%** | **100.00%** |
-| Wasted Tool Calls | 415 | 115 | 115 |
-| Wasted Call Reduction (WCR) | — | **72.29%** | **72.29%** |
-| False Intervention Rate (FIR) | — | **0.00%** | **0.00%** |
+### 420-Case Benchmark Across 12 Scenario Families (unseen seeds 100–134)
 
-### P2 400-Case Benchmark (50 seeds × 8 families, unseen seeds 100–149)
-
-| Metric | Unprotected | Rule-Based | Adaptive Learned |
-|---|---:|---:|---:|
-| Completed Tasks | 150 / 400 | 400 / 400 | 400 / 400 |
-| Task Completion Rate (TCR) | 37.50% | **100.00%** | **100.00%** |
-| Wasted Tool Calls | 2,075 | 576 | 576 |
-| Wasted Call Reduction (WCR) | — | **72.24%** | **72.24%** |
-| False Intervention Rate (FIR) | — | **0.00%** | **0.00%** |
+| Metric | Unprotected | Rule-Based | Rule-Imitation | Outcome-Supervised |
+|---|---:|---:|---:|---:|
+| Completed Tasks | 175 / 420 | 350 / 420 | 350 / 420 | **420 / 420** |
+| Task Completion Rate (TCR) | 41.67% | 83.33% | 83.33% | **100.00%** |
+| Recovery Success Rate (RSR) | 0.00% | 80.98% | 80.98% | **100.00%** |
+| Safe Termination Rate | 0.00% | 100.00% | 100.00% | — |
+| Wasted Tool Calls | 2,257 | 753 | 753 | **718** |
+| Wasted Call Reduction (WCR) | — | 66.64% | 66.64% | **68.19%** |
+| False Intervention Rate (FIR) | 0.00% | 12.38% | 12.38% | **0.00%** |
 
 See [`BENCHMARK.md`](BENCHMARK.md) and [`EXPERIMENTS.md`](EXPERIMENTS.md) for ablation studies.
 
