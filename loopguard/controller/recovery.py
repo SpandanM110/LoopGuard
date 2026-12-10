@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 from typing import Any
 
 from loopguard.controller.validator import PolicyValidator, SafetyConfig, ValidationResult
@@ -31,11 +32,12 @@ class SafetyController:
         self.approved_tools = approved_tools
         self.tool_risk_levels = tool_risk_levels or {}
         self._succeeded_side_effects: set[str] = set()
+        self._lock = threading.Lock()
         self.audit_log: list[dict[str, Any]] = []
 
     def get_tool_risk(self, tool_name: str) -> ToolRiskLevel:
-        """Return pre-execution risk classification for a tool."""
-        return self.tool_risk_levels.get(tool_name, "low")
+        """Return pre-execution risk classification; unknown tools fail closed as 'high'."""
+        return self.tool_risk_levels.get(tool_name, "high")
 
     def is_tool_authorized(self, tool_name: str) -> bool:
         """Return True if tool_name is permitted by approved_tools (when configured)."""
@@ -81,17 +83,18 @@ class SafetyController:
                 approved_tools=self.approved_tools,
             )
 
-        self.audit_log.append(
-            {
-                "task_id": trajectory.task_id,
-                "step": len(trajectory.events),
-                "raw_action": raw_decision.action if isinstance(raw_decision, RecoveryDecision) else None,
-                "approved_action": result.approved_decision.action,
-                "is_valid": result.is_valid,
-                "fallback_applied": result.fallback_applied,
-                "violations": result.violations,
-            }
-        )
+        with self._lock:
+            self.audit_log.append(
+                {
+                    "task_id": trajectory.task_id,
+                    "step": len(trajectory.events),
+                    "raw_action": raw_decision.action if isinstance(raw_decision, RecoveryDecision) else None,
+                    "approved_action": result.approved_decision.action,
+                    "is_valid": result.is_valid,
+                    "fallback_applied": result.fallback_applied,
+                    "violations": result.violations,
+                }
+            )
         return result
 
     @staticmethod
@@ -105,11 +108,12 @@ class SafetyController:
         arguments: dict[str, Any],
         risk_level: ToolRiskLevel,
     ) -> bool:
-        """Prevent duplicate execution of succeeded side-effecting operations."""
+        """Prevent duplicate execution of succeeded side-effecting operations (thread-safe)."""
         if risk_level == "low":
             return True
         fp = self._call_fingerprint(tool_name, arguments)
-        return fp not in self._succeeded_side_effects
+        with self._lock:
+            return fp not in self._succeeded_side_effects
 
     def record_tool_outcome(
         self,
@@ -118,7 +122,8 @@ class SafetyController:
         risk_level: ToolRiskLevel,
         error: str | None,
     ) -> None:
-        """Record successful non-low-risk tool calls for idempotency enforcement."""
+        """Record successful non-low-risk tool calls for idempotency enforcement (thread-safe)."""
         if risk_level != "low" and error is None:
             fp = self._call_fingerprint(tool_name, arguments)
-            self._succeeded_side_effects.add(fp)
+            with self._lock:
+                self._succeeded_side_effects.add(fp)

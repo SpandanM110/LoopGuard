@@ -183,6 +183,13 @@ def _rollout_counterfactual(
             feats = extractor.extract(recorder.trajectory, tool_switch_count=tool_switches, intervention_count=interventions)
             if followup_mode == "greedy_continue":
                 act = "CONTINUE"
+            elif followup_mode == "conservative_stop":
+                act = "STOP" if feats.steps_since_progress >= 2 else "CONTINUE"
+            elif followup_mode == "eager_switch":
+                if feats.consecutive_errors >= 1 and feats.tool_switch_count == 0 and "SWITCH_TOOL" in scenario.available_actions:
+                    act = "SWITCH_TOOL"
+                else:
+                    act = followup_policy.decide(scenario.task, recorder.trajectory, feats, scenario.available_actions).action
             elif candidate_action == "CONTINUE" and 0 < feats.consecutive_errors <= 3 and feats.remaining_budget >= 2:
                 # When evaluating CONTINUE on transient errors, allow up to 3 consecutive retries before fallback
                 act = "CONTINUE"
@@ -564,29 +571,45 @@ def generate_datasets(
 
 
 def measure_followup_sensitivity(seeds: int = 5) -> dict[str, Any]:
-    """Compare counterfactual labels under rule_based vs greedy_continue follow-up policies."""
+    """Compare counterfactual labels across 4 follow-up strategies with per-family agreement."""
     extractor = FeatureExtractor()
     rule_policy = RuleBasedPolicy()
+    modes = ("rule_based", "greedy_continue", "conservative_stop", "eager_switch")
     total = 0
-    agreements = 0
+    full_agreements = 0
+    pairwise_vs_rule: dict[str, int] = {m: 0 for m in modes if m != "rule_based"}
+    per_family: dict[str, dict[str, int]] = {fam: {"total": 0, "all_agree": 0} for fam in SCENARIO_FAMILIES}
+
     for seed in range(seeds):
         for family in SCENARIO_FAMILIES:
             scenario = _customize_scenario(family, seed)
-            res_rule = [
-                _rollout_counterfactual(scenario, [], cand, extractor, rule_policy, followup_mode="rule_based")
-                for cand in ALL_ACTIONS
-            ]
-            res_greedy = [
-                _rollout_counterfactual(scenario, [], cand, extractor, rule_policy, followup_mode="greedy_continue")
-                for cand in ALL_ACTIONS
-            ]
+            chosen: dict[str, str] = {}
+            for m in modes:
+                res = [
+                    _rollout_counterfactual(scenario, [], cand, extractor, rule_policy, followup_mode=m)
+                    for cand in ALL_ACTIONS
+                ]
+                chosen[m] = _select_best_counterfactual(res)["action"]
+
             total += 1
-            if _select_best_counterfactual(res_rule)["action"] == _select_best_counterfactual(res_greedy)["action"]:
-                agreements += 1
+            per_family[family]["total"] += 1
+            if len(set(chosen.values())) == 1:
+                full_agreements += 1
+                per_family[family]["all_agree"] += 1
+            for m in pairwise_vs_rule:
+                if chosen[m] == chosen["rule_based"]:
+                    pairwise_vs_rule[m] += 1
+
     return {
         "evaluated_prefixes": total,
-        "agreements": agreements,
-        "agreement_rate_pct": round(agreements / total * 100.0, 2) if total else 0.0,
+        "all_four_agree_count": full_agreements,
+        "all_four_agree_pct": round(full_agreements / total * 100.0, 2) if total else 0.0,
+        "pairwise_agreement_with_rule_based_pct": {
+            m: round(c / total * 100.0, 2) if total else 0.0 for m, c in pairwise_vs_rule.items()
+        },
+        "per_family_all_agree": {
+            fam: f"{stats['all_agree']}/{stats['total']}" for fam, stats in per_family.items()
+        },
     }
 
 

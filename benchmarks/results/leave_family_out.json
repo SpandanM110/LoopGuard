@@ -1,0 +1,10 @@
+{
+  "generated_at": "2026-12-10T08:32:21.760273+00:00",
+  "held_out_families": [
+    "delayed_recovery_retry",
+    "polling_changing_state"
+  ],
+  "train_examples_10_families": 1423,
+  "test_examples_2_held_out_families": 82,
+  "cross_family_accuracy": 0.0
+}

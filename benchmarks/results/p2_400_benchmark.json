@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-10T08:13:58.305663+00:00",
+  "generated_at": "2026-12-10T08:32:12.402729+00:00",
   "total_tasks": 420,
   "scenario_families": 12,
   "cases_per_family": 35,
@@ -15,10 +15,10 @@
     "command": "python -m loopguard.evaluation.ablation --cases-per-family 35 --start-seed 100"
   },
   "runtimes_sec": {
-    "unprotected": 21.13,
-    "rule_based": 16.03,
-    "rule_imitation": 57.34,
-    "outcome_supervised": 36.62
+    "unprotected": 26.7,
+    "rule_based": 20.06,
+    "rule_imitation": 72.71,
+    "outcome_supervised": 42.12
   },
   "confidence_intervals_95": {
     "unprotected": {
@@ -27,6 +27,13 @@
         "rate_pct": 41.67,
         "ci95_low_pct": 37.05,
         "ci95_high_pct": 46.44
+      },
+      "tcr_cluster_bootstrap_95": {
+        "method": "cluster_bootstrap_95_by_family",
+        "n_clusters": 12,
+        "n_boot": 1000,
+        "ci95_low_pct": 16.67,
+        "ci95_high_pct": 66.67
       }
     },
     "rule_based": {
@@ -35,6 +42,13 @@
         "rate_pct": 83.33,
         "ci95_low_pct": 79.47,
         "ci95_high_pct": 86.59
+      },
+      "tcr_cluster_bootstrap_95": {
+        "method": "cluster_bootstrap_95_by_family",
+        "n_clusters": 12,
+        "n_boot": 1000,
+        "ci95_low_pct": 58.33,
+        "ci95_high_pct": 100.0
       }
     },
     "rule_imitation": {
@@ -43,6 +57,13 @@
         "rate_pct": 83.33,
         "ci95_low_pct": 79.47,
         "ci95_high_pct": 86.59
+      },
+      "tcr_cluster_bootstrap_95": {
+        "method": "cluster_bootstrap_95_by_family",
+        "n_clusters": 12,
+        "n_boot": 1000,
+        "ci95_low_pct": 58.33,
+        "ci95_high_pct": 100.0
       }
     },
     "outcome_supervised": {
@@ -51,8 +72,23 @@
         "rate_pct": 100.0,
         "ci95_low_pct": 99.09,
         "ci95_high_pct": 100.0
+      },
+      "tcr_cluster_bootstrap_95": {
+        "method": "cluster_bootstrap_95_by_family",
+        "n_clusters": 12,
+        "n_boot": 1000,
+        "ci95_low_pct": 100.0,
+        "ci95_high_pct": 100.0
       }
     }
+  },
+  "paired_comparison_outcome_vs_rule": {
+    "total_paired_tasks": 420,
+    "both_pass": 350,
+    "only_outcome_supervised_pass": 70,
+    "only_rule_based_pass": 0,
+    "both_fail": 0,
+    "paired_tcr_diff_pp": 16.67
   },
   "configurations": {
     "unprotected": {

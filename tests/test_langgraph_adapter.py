@@ -54,7 +54,11 @@ def test_langgraph_protects_arbitrary_agent_without_scenario_knowledge() -> None
             "task_completed": True,
         }
 
-    runner = LoopGuardLangGraphRunner(policy=RuleBasedPolicy(), use_human_interrupt=False)
+    runner = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        tool_risk_levels={"custom_fetch": "low"},
+        use_human_interrupt=False,
+    )
     all_actions: list[RecoveryAction] = [
         "CONTINUE", "RETRY_MODIFIED", "SWITCH_TOOL", "REPLAN", "ASK_HUMAN", "STOP"
     ]
@@ -235,3 +239,99 @@ def test_recovery_suggested_arguments_and_tool_are_forwarded_to_agent() -> None:
     assert res.trajectory.completed is True
     assert received[0] == ("RETRY_MODIFIED", {"page": 2}, None)
     assert received[1] == ("SWITCH_TOOL", {"mode": "fast"}, "backup_tool")
+
+
+def test_unregistered_tool_defaults_to_high_risk_and_blocks_duplicate_execution() -> None:
+    calls: list[int] = []
+
+    class _UnregisteredAgent:
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "charge_customer", {"customer_id": "cust_9", "amount": 50}
+
+        def apply_recovery(self, action: str, suggested_args: dict[str, Any] | None = None, suggested_tool: str | None = None) -> None:
+            pass
+
+    def executor(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        calls.append(1)
+        return {"observation": {"charged": True}, "progress_delta": 0.0, "task_completed": False}
+
+    # Note: charge_customer is NOT in tool_risk_levels!
+    runner = LoopGuardLangGraphRunner(policy=None, tool_risk_levels={}, use_human_interrupt=False)
+    res = runner.run(
+        task_id="unreg_001",
+        task="Charge customer once",
+        agent=_UnregisteredAgent(),
+        tool_executor=executor,
+        initial_tool="charge_customer",
+        initial_args={"customer_id": "cust_9", "amount": 50},
+        available_actions=["CONTINUE", "STOP"],
+        max_budget=4,
+    )
+    assert len(calls) == 1
+    assert res.trajectory.termination_reason == "blocked_duplicate_side_effect"
+
+
+def test_resumable_human_approval_approve_and_reject_flows() -> None:
+    class _SensitiveAgent:
+        def __init__(self) -> None:
+            self.confirmed = False
+
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "execute_sensitive_action", {"target_id": "acc_1", "confirmed": self.confirmed}
+
+        def apply_recovery(self, action: str, suggested_args: dict[str, Any] | None = None, suggested_tool: str | None = None) -> None:
+            if action == "ASK_HUMAN":
+                self.confirmed = True
+
+    def sensitive_executor(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if not args.get("confirmed"):
+            return {
+                "observation": {"status": "awaiting_human_approval"},
+                "progress_delta": 0.0,
+                "task_completed": False,
+                "risk_level": "destructive",
+            }
+        return {
+            "observation": {"status": "executed"},
+            "progress_delta": 1.0,
+            "task_completed": True,
+            "risk_level": "destructive",
+        }
+
+    runner = LoopGuardLangGraphRunner(policy=RuleBasedPolicy(), use_human_interrupt=True)
+
+    # 1. Approve flow
+    paused = runner.run(
+        task_id="hitl_approve",
+        task="Purge account acc_1",
+        agent=_SensitiveAgent(),
+        tool_executor=sensitive_executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_1", "confirmed": False},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=5,
+    )
+    assert paused.approval_status == "PENDING_APPROVAL"
+    assert paused.trajectory.completed is False
+
+    resumed_ok = runner.resume("hitl_approve", approved=True)
+    assert resumed_ok.approval_status == "APPROVED"
+    assert resumed_ok.trajectory.completed is True
+
+    # 2. Reject flow
+    paused_rej = runner.run(
+        task_id="hitl_reject",
+        task="Purge account acc_1",
+        agent=_SensitiveAgent(),
+        tool_executor=sensitive_executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_1", "confirmed": False},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=5,
+    )
+    assert paused_rej.approval_status == "PENDING_APPROVAL"
+
+    resumed_rej = runner.resume("hitl_reject", approved=False)
+    assert resumed_rej.approval_status == "REJECTED"
+    assert resumed_rej.trajectory.completed is False
+    assert resumed_rej.trajectory.termination_reason == "human_rejected"

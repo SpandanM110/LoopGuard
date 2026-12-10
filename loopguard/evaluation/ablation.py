@@ -37,6 +37,64 @@ def _sha256_file(path: str | Path) -> str | None:
     return hashlib.sha256(p.read_bytes()).hexdigest()[:16]
 
 
+def _cluster_bootstrap_ci_95(
+    results: list[Any],
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> dict[str, float | str]:
+    """Cluster-aware 95% bootstrap CI resampling scenario-family clusters."""
+    from collections import defaultdict
+
+    clusters: dict[str, list[float]] = defaultdict(list)
+    for r in results:
+        clusters[r.scenario.scenario_family].append(100.0 if r.trajectory.completed else 0.0)
+    fam_keys = list(clusters.keys())
+    if not fam_keys:
+        return {"method": "cluster_bootstrap_95", "ci95_low_pct": 0.0, "ci95_high_pct": 0.0}
+
+    rng = np.random.default_rng(seed)
+    boot_means: list[float] = []
+    for _ in range(n_boot):
+        sampled_fams = rng.choice(fam_keys, size=len(fam_keys), replace=True)
+        vals = [v for f in sampled_fams for v in clusters[str(f)]]
+        boot_means.append(float(np.mean(vals)))
+    low, high = np.percentile(boot_means, [2.5, 97.5])
+    return {
+        "method": "cluster_bootstrap_95_by_family",
+        "n_clusters": len(fam_keys),
+        "n_boot": n_boot,
+        "ci95_low_pct": round(float(low), 2),
+        "ci95_high_pct": round(float(high), 2),
+    }
+
+
+def _paired_tcr_diff(results_a: list[Any], results_b: list[Any]) -> dict[str, Any]:
+    """Paired comparison between policy A (outcome_supervised) and policy B (rule_based)."""
+    both_pass = 0
+    only_a = 0
+    only_b = 0
+    both_fail = 0
+    for ra, rb in zip(results_a, results_b):
+        ca = ra.trajectory.completed
+        cb = rb.trajectory.completed
+        if ca and cb:
+            both_pass += 1
+        elif ca and not cb:
+            only_a += 1
+        elif not ca and cb:
+            only_b += 1
+        else:
+            both_fail += 1
+    n = len(results_a)
+    diff_pp = round((only_a - only_b) / n * 100.0, 2) if n else 0.0
+    return {
+        "total_paired_tasks": n,
+        "both_pass": both_pass,
+        "only_outcome_supervised_pass": only_a,
+        "only_rule_based_pass": only_b,
+        "both_fail": both_fail,
+        "paired_tcr_diff_pp": diff_pp,
+    }
 def _wilson_ci_95(successes: int, total: int) -> dict[str, float | str]:
     """Compute 95% Wilson score binomial confidence interval (in percentage)."""
     if total == 0:
@@ -128,11 +186,15 @@ def run_benchmark_comparison(
         ).model_dump(),
     }
 
-    # 95% Wilson score binomial confidence intervals for TCR
+    # 95% Wilson score + cluster-aware bootstrap CIs for TCR
     ci_stats: dict[str, Any] = {}
     for name, res_list in results_map.items():
         comp = sum(1 for r in res_list if r.trajectory.completed)
-        ci_stats[name] = {"tcr_wilson_95": _wilson_ci_95(comp, len(res_list))}
+        ci_stats[name] = {
+            "tcr_wilson_95": _wilson_ci_95(comp, len(res_list)),
+            "tcr_cluster_bootstrap_95": _cluster_bootstrap_ci_95(res_list),
+        }
+    paired_comparison = _paired_tcr_diff(results_map["outcome_supervised"], results_map["rule_based"])
 
     # Unseen generalization suite (new tool names, schemas, and paraphrased tasks)
     unseen_summary: dict[str, Any] = {}
@@ -180,6 +242,7 @@ def run_benchmark_comparison(
         },
         "runtimes_sec": runtimes,
         "confidence_intervals_95": ci_stats,
+        "paired_comparison_outcome_vs_rule": paired_comparison,
         "configurations": configs,
         "unseen_generalization": unseen_summary,
     }
@@ -270,6 +333,44 @@ def run_ablation_studies(
     return ablations
 
 
+def run_leave_two_families_out(
+    data_dir: str | Path = "data",
+    held_out_families: tuple[str, str] = ("delayed_recovery_retry", "polling_changing_state"),
+    output_path: str | Path = "benchmarks/results/leave_family_out.json",
+) -> dict[str, Any]:
+    """Train on 10 scenario families and evaluate on 2 genuinely held-out families."""
+    base = Path(data_dir)
+    raw_train = [json.loads(l) for l in (base / "train.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    raw_test = [json.loads(l) for l in (base / "test.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+
+    X_train_all, y_train_all = load_jsonl_as_dataframe(base / "train.jsonl")
+    X_test_all, y_test_all = load_jsonl_as_dataframe(base / "test.jsonl")
+
+    keep_train = [i for i, r in enumerate(raw_train) if r["scenario_family"] not in held_out_families]
+    keep_test = [i for i, r in enumerate(raw_test) if r["scenario_family"] in held_out_families]
+
+    X_tr = X_train_all.iloc[keep_train].reset_index(drop=True)
+    y_tr = [y_train_all[i] for i in keep_train]
+    X_te = X_test_all.iloc[keep_test].reset_index(drop=True)
+    y_te = [y_test_all[i] for i in keep_test]
+
+    pipe = _train_ablation_pipeline(X_tr, y_tr, NUMERIC_COLS, use_text=True)
+    preds = list(pipe.predict(X_te))
+    acc = round(float(accuracy_score(y_te, preds)), 4)
+
+    payload = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "held_out_families": list(held_out_families),
+        "train_examples_10_families": len(y_tr),
+        "test_examples_2_held_out_families": len(y_te),
+        "cross_family_accuracy": acc,
+    }
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return payload
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run LoopGuard 12-family benchmark and ablations.")
     parser.add_argument("--cases-per-family", type=int, default=40)
@@ -278,6 +379,7 @@ def main() -> None:
 
     bench = run_benchmark_comparison(cases_per_family=args.cases_per_family, start_seed=args.start_seed)
     ab = run_ablation_studies()
+    lfo = run_leave_two_families_out()
 
     print(f"=== LoopGuard Benchmark ({bench['total_tasks']} tasks, {bench['scenario_families']} families) ===")
     for name, m in bench["configurations"].items():
@@ -296,6 +398,8 @@ def main() -> None:
         )
     print("\n=== Ablation Studies ===")
     print(json.dumps(ab["studies"], indent=2))
+    print("\n=== Leave-Two-Families-Out Cross-Family Evaluation ===")
+    print(json.dumps(lfo, indent=2))
 
 
 if __name__ == "__main__":

@@ -2,27 +2,27 @@
 
 ## 420-Case Evaluation Across 12 Scenario Families (Unseen Seeds `100`–`134`)
 
-Evaluated across **35 unseen seeds × 12 scenario families = 420 tasks per configuration** inside the scenario-agnostic LangGraph `StateGraph` runtime with **bounded 2-step recovery-window attribution** and **95% Wilson score binomial confidence intervals** (`wilson_score_95`):
+Evaluated across **35 unseen seeds × 12 scenario families = 420 tasks per configuration** inside the scenario-agnostic LangGraph `StateGraph` runtime with **bounded 2-step recovery-window attribution**, **95% Wilson score intervals**, and **cluster-aware 95% bootstrap CIs** (1,000 replicates resampling the 12 scenario-family clusters):
 
-| Configuration | Completed | TCR (%) | 95% Wilson CI | RSR (%) | SafeStop (%) | Wasted Calls | WCR (%) | FIR (%) |
-|---|---:|---:|---|---:|---:|---:|---:|---:|
-| Unprotected Agent | 175 / 420 | 41.67% | `[37.05%, 46.44%]` | 0.00% | 0.00% | 2,257 | — | 0.00% |
-| Rule-Based LoopGuard | 350 / 420 | 83.33% | `[79.47%, 86.59%]` | 80.98% | 100.00% | 753 | 66.64% | 12.38% |
-| Rule-Imitation Model | 350 / 420 | 83.33% | `[79.47%, 86.59%]` | 45.99% | 100.00% | 1,068 | 52.68% | 12.38% |
-| **Counterfactual Outcome-Supervised** | **420 / 420** | **100.00%** | **`[99.09%, 100.00%]`** | **100.00%** | — | **367** | **83.74%** | **0.00%** |
+| Configuration | Completed | TCR (%) | Wilson 95% CI | Cluster Bootstrap 95% CI | RSR (%) | Wasted Calls | WCR (%) | FIR (%) |
+|---|---:|---:|---|---|---:|---:|---:|---:|
+| Unprotected Agent | 175 / 420 | 41.67% | `[37.05%, 46.44%]` | `[16.67%, 66.67%]` | 0.00% | 2,257 | — | 0.00% |
+| Rule-Based LoopGuard | 350 / 420 | 83.33% | `[79.47%, 86.59%]` | `[58.33%, 100.00%]` | 80.98% | 753 | 66.64% | 12.38% |
+| Rule-Imitation Model | 350 / 420 | 83.33% | `[79.47%, 86.59%]` | `[58.33%, 100.00%]` | 45.99% | 1,068 | 52.68% | 12.38% |
+| **Counterfactual Outcome-Supervised** | **420 / 420** | **100.00%** | **`[99.09%, 100.00%]`** | **`[100.00%, 100.00%]`** | **100.00%** | **367** | **83.74%** | **0.00%** |
 
-## Unseen Generalization Suite (40 Tasks — New Tool Names & Schemas)
+- **Paired Comparison (Counterfactual Outcome-Supervised vs. Rule-Based on 420 tasks):** `350` both pass, **`70` only Outcome-Supervised passes**, `0` only Rule-Based passes (**+16.67 percentage points** paired TCR gain).
 
-Evaluated on 4 scenario families (`unseen_graphql_pagination`, `unseen_stalled_cursor`, `unseen_rate_limited_batch`, `unseen_double_fallback_outage`) excluded from training (raw artifact: [`benchmarks/results/unseen_generalization.json`](benchmarks/results/unseen_generalization.json)):
+## Unseen Generalization & Cross-Family Evaluation
 
-| Configuration | Completed | TCR (%) | 95% Wilson CI | Wasted Calls | False Interventions |
-|---|---:|---:|---|---:|---:|
-| Unprotected Agent | 20 / 40 | 50.00% | `[35.20%, 64.80%]` | 180 | 0 |
-| Rule-Based LoopGuard | 20 / 40 | 50.00% | `[35.20%, 64.80%]` | 100 | 0 |
-| Rule-Imitation Model | 10 / 40 | 25.00% | `[14.19%, 40.19%]` | 210 | 0 |
-| Counterfactual Outcome-Supervised | 20 / 40 | 50.00% | `[35.20%, 64.80%]` | 160 | **0** |
-
-*Preliminary finding:* On completely unseen tool names and schemas, the counterfactual model achieves **50.00% TCR** with **0 false interventions** (matching `RuleBasedPolicy`'s 50.00% TCR and outperforming `RuleImitation`'s 25.00%, though `RuleBasedPolicy` wastes fewer calls at 100 vs. 160). This is an initial generalization baseline, not yet a demonstrated advantage over rules on unseen schemas.
+1. **Unseen Tool & Schema Suite (40 tasks, [`benchmarks/results/unseen_generalization.json`](benchmarks/results/unseen_generalization.json)):**
+   - Unprotected: `50.00%` TCR `[35.20%, 64.80%]` (`180` wasted, `0` FIR)
+   - Rule-Based: `50.00%` TCR `[35.20%, 64.80%]` (`100` wasted, `0` FIR)
+   - Rule-Imitation: `25.00%` TCR `[14.19%, 40.19%]` (`210` wasted, `0` FIR)
+   - Counterfactual Outcome-Supervised: `50.00%` TCR `[35.20%, 64.80%]` (`160` wasted, `0` FIR)
+2. **Leave-Two-Families-Out Cross-Family Split ([`benchmarks/results/leave_family_out.json`](benchmarks/results/leave_family_out.json)):**
+   - Trained on 10 families (`1,423` examples), tested on 2 completely held-out families (`delayed_recovery_retry`, `polling_changing_state`, `82` examples): **`0.00%` cross-family accuracy** (`0/82`).
+   - *Interpretation:* Seed-level held-out evaluation reaches `100%` within the 12 known families, but **cross-family generalization to entirely unseen failure patterns remains an open challenge** requiring broader training coverage or LLM-scale policy generalization.
 
 ## Ablation Studies (509 Counterfactual Held-Out Examples)
 
@@ -35,8 +35,7 @@ Evaluated on 4 scenario families (`unseen_graphql_pagination`, `unseen_stalled_c
 ## Reproducibility
 
 - **Command:** `python -m loopguard.evaluation.ablation --cases-per-family 35 --start-seed 100`
-- **Raw Artifacts:** [`benchmarks/results/p2_400_benchmark.json`](benchmarks/results/p2_400_benchmark.json), [`benchmarks/results/p2_ablations.json`](benchmarks/results/p2_ablations.json), [`benchmarks/results/unseen_generalization.json`](benchmarks/results/unseen_generalization.json)
-- **Outcome model SHA-256 (prefix):** `ff4f729bef16c806` (`models/loopguard_policy_v1.joblib`)
-- **Rule-imitation model SHA-256 (prefix):** `e911830e68f5cfd7` (`models/loopguard_rule_imitation_v1.joblib`)
-- **Train / Test dataset SHA-256 (prefix):** `faefcec11755c370` / `1bbda6b7eb1dab7d`
-- **CI:** `.github/workflows/ci.yml` runs `pytest -v` (29 tests) on every push and pull request.
+- **Raw Artifacts:** [`benchmarks/results/p2_400_benchmark.json`](benchmarks/results/p2_400_benchmark.json), [`benchmarks/results/p2_ablations.json`](benchmarks/results/p2_ablations.json), [`benchmarks/results/unseen_generalization.json`](benchmarks/results/unseen_generalization.json), [`benchmarks/results/leave_family_out.json`](benchmarks/results/leave_family_out.json)
+- **Outcome / Imitation Model SHA-256 (prefix):** `ff4f729bef16c806` / `e911830e68f5cfd7`
+- **Train / Test Dataset SHA-256 (prefix):** `faefcec11755c370` / `1bbda6b7eb1dab7d`
+- **CI:** `.github/workflows/ci.yml` runs `pytest -v` (31 tests) on every push and pull request.
