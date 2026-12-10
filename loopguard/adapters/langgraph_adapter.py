@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import inspect
+import json
 import operator
 import threading
 import time
+import uuid
 from typing import Annotated, Any, Callable, Literal, TypedDict
 
 from langgraph.checkpoint.memory import MemorySaver
@@ -42,6 +46,32 @@ def _extract_target(args: dict[str, Any]) -> str | None:
         if val is not None and str(val) != "":
             return str(val)
     return None
+
+
+def _compute_approval_hmac(
+    secret: str | bytes,
+    *,
+    request_id: str,
+    task_id: str,
+    tool_name: str,
+    fingerprint: str,
+    target: str | None,
+    expires_at: float | None,
+) -> str:
+    """Compute keyed HMAC-SHA256 over immutable approval-binding fields."""
+    key = secret.encode("utf-8") if isinstance(secret, str) else secret
+    payload = json.dumps(
+        {
+            "request_id": request_id,
+            "task_id": task_id,
+            "tool": tool_name,
+            "fingerprint": fingerprint,
+            "target": target,
+            "expires_at": round(float(expires_at), 6) if expires_at is not None else None,
+        },
+        sort_keys=True,
+    )
+    return hmac.new(key, payload.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
@@ -112,6 +142,8 @@ class AgentState(TypedDict):
     approval_actor: str | None
     approval_requested_at: float | None
     approval_expires_at: float | None
+    approval_request_id: str | None
+    approval_hmac: str | None
     idempotency_key: str | None
     pre_check_route: str
 
@@ -155,6 +187,7 @@ class LoopGuardLangGraphRunner:
         authorized_operators: set[str] | None = None,
         operator_token_verifier: Callable[[str, str | None], bool] | None = None,
         production_mode: bool = False,
+        approval_hmac_secret: str | bytes | None = None,
     ) -> None:
         eff_require_schemas = (
             production_mode if require_tool_arg_schemas is None else require_tool_arg_schemas
@@ -195,6 +228,7 @@ class LoopGuardLangGraphRunner:
         self.authorized_operators = authorized_operators
         self.operator_token_verifier = operator_token_verifier
         self.production_mode = production_mode
+        self.approval_hmac_secret = approval_hmac_secret
         if idempotency_store is not None:
             self.idempotency_store: InMemoryIdempotencyStore | SQLiteIdempotencyStore = idempotency_store
         elif durable_db_path is not None:
@@ -437,12 +471,77 @@ class LoopGuardLangGraphRunner:
                             "termination_reason": "blocked_approval_mismatch",
                             "messages": [{"role": "system", "content": "Persisted approval metadata mismatch"}],
                         }
+                if self.approval_hmac_secret is not None and interrupt_enabled:
+                    s_req_id = state.get("approval_request_id")
+                    s_mac = state.get("approval_hmac")
+                    if (
+                        not isinstance(s_req_id, str)
+                        or not s_req_id
+                        or not isinstance(s_mac, str)
+                        or not s_mac
+                    ):
+                        recorder.mark_terminated("blocked_approval_mismatch", completed=False)
+                        return {
+                            "pre_check_route": "stop",
+                            "recovery_action": "STOP",
+                            "termination_reason": "blocked_approval_mismatch",
+                            "messages": [{"role": "system", "content": "Missing approval HMAC integrity metadata"}],
+                        }
+                    expected_mac = _compute_approval_hmac(
+                        self.approval_hmac_secret,
+                        request_id=s_req_id,
+                        task_id=task_id,
+                        tool_name=tool_name,
+                        fingerprint=fp,
+                        target=target,
+                        expires_at=state.get("approval_expires_at"),
+                    )
+                    if not hmac.compare_digest(s_mac, expected_mac):
+                        recorder.mark_terminated("blocked_approval_mismatch", completed=False)
+                        return {
+                            "pre_check_route": "stop",
+                            "recovery_action": "STOP",
+                            "termination_reason": "blocked_approval_mismatch",
+                            "messages": [{"role": "system", "content": "Invalid approval HMAC signature"}],
+                        }
+                    if isinstance(self._checkpointer, SQLiteCheckpointSaver) and isinstance(active_persisted_ref[0] or self._checkpointer.load_session(task_id), dict):
+                        pm = active_persisted_ref[0] or self._checkpointer.load_session(task_id)
+                        assert pm is not None
+                        p_req_id = pm.get("approval_request_id")
+                        p_mac = pm.get("approval_hmac")
+                        if (
+                            not isinstance(p_req_id, str)
+                            or p_req_id != s_req_id
+                            or not isinstance(p_mac, str)
+                            or not hmac.compare_digest(p_mac, expected_mac)
+                        ):
+                            recorder.mark_terminated("blocked_approval_mismatch", completed=False)
+                            return {
+                                "pre_check_route": "stop",
+                                "recovery_action": "STOP",
+                                "termination_reason": "blocked_approval_mismatch",
+                                "messages": [{"role": "system", "content": "Persisted approval HMAC mismatch"}],
+                            }
 
             # 3. Intercept destructive operations BEFORE calling tool_executor (TTL starts at request creation)
             if pre_risk == "destructive" and interrupt_enabled and not state.get("human_approved"):
                 req_at = time.time()
                 ttl = active_ttl_ref[0]
                 exp_at = (req_at + float(ttl)) if ttl is not None else None
+                req_id = uuid.uuid4().hex
+                mac = (
+                    _compute_approval_hmac(
+                        self.approval_hmac_secret,
+                        request_id=req_id,
+                        task_id=task_id,
+                        tool_name=tool_name,
+                        fingerprint=fp,
+                        target=target,
+                        expires_at=exp_at,
+                    )
+                    if self.approval_hmac_secret is not None
+                    else None
+                )
                 return {
                     "pre_check_route": "ask_human",
                     "recovery_action": "ASK_HUMAN",
@@ -452,6 +551,8 @@ class LoopGuardLangGraphRunner:
                     "approved_target": target,
                     "approval_requested_at": req_at,
                     "approval_expires_at": exp_at,
+                    "approval_request_id": req_id,
+                    "approval_hmac": mac,
                 }
 
             # 4. Atomic idempotency reservation BEFORE calling tool_executor
@@ -671,6 +772,8 @@ class LoopGuardLangGraphRunner:
                     "approval_actor": None,
                     "approval_requested_at": None,
                     "approval_expires_at": None,
+                    "approval_request_id": None,
+                    "approval_hmac": None,
                 }
 
             return {
@@ -685,6 +788,8 @@ class LoopGuardLangGraphRunner:
                 "approval_actor": None,
                 "approval_requested_at": None,
                 "approval_expires_at": None,
+                "approval_request_id": None,
+                "approval_hmac": None,
             }
 
         def features_node(state: AgentState) -> dict[str, Any]:
@@ -833,6 +938,8 @@ class LoopGuardLangGraphRunner:
                         "fingerprint": state.get("approved_call_fingerprint"),
                         "requested_at": state.get("approval_requested_at"),
                         "expires_at": expires_at,
+                        "request_id": state.get("approval_request_id"),
+                        "approval_hmac": state.get("approval_hmac"),
                     }
                 )
                 if isinstance(raw_reply, dict):
@@ -1037,6 +1144,8 @@ class LoopGuardLangGraphRunner:
             "approval_actor": None,
             "approval_requested_at": None,
             "approval_expires_at": None,
+            "approval_request_id": None,
+            "approval_hmac": None,
             "idempotency_key": None,
             "pre_check_route": "execute_tool",
         }
@@ -1075,6 +1184,8 @@ class LoopGuardLangGraphRunner:
                     intr_val.get("target") if isinstance(intr_val, dict) else None
                 ),
                 "approved_call_fingerprint": intr_val.get("fingerprint") if isinstance(intr_val, dict) else None,
+                "approval_request_id": intr_val.get("request_id") if isinstance(intr_val, dict) else None,
+                "approval_hmac": intr_val.get("approval_hmac") if isinstance(intr_val, dict) else None,
             }
             persisted_approval_ref[0] = persisted_payload
             with self._session_lock:

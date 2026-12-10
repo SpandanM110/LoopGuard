@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-10T11:58:20.732525+00:00",
+  "generated_at": "2026-12-10T13:24:09.380370+00:00",
   "confidence_threshold": 0.55,
   "num_families": 12,
   "macro_leave_one_family_out_accuracy": 0.2142,
@@ -170,22 +170,46 @@
     "rule_based": {
       "tasks": 40,
       "completion_rate": 0.5,
-      "wasted_calls": 100
+      "wasted_calls": 100,
+      "per_family_outcomes": {
+        "unseen_graphql_pagination:ok": 10,
+        "unseen_stalled_cursor:ok": 10,
+        "unseen_rate_limited_batch:fail": 10,
+        "unseen_double_fallback_outage:fail": 10
+      }
     },
     "deployed_full": {
       "tasks": 40,
       "completion_rate": 0.5,
-      "wasted_calls": 170
+      "wasted_calls": 170,
+      "per_family_outcomes": {
+        "unseen_graphql_pagination:ok": 10,
+        "unseen_stalled_cursor:fail": 10,
+        "unseen_rate_limited_batch:ok": 10,
+        "unseen_double_fallback_outage:fail": 10
+      }
     },
     "safety_constrained_learned": {
       "tasks": 40,
       "completion_rate": 0.25,
-      "wasted_calls": 180
+      "wasted_calls": 180,
+      "per_family_outcomes": {
+        "unseen_graphql_pagination:ok": 10,
+        "unseen_stalled_cursor:fail": 10,
+        "unseen_rate_limited_batch:fail": 10,
+        "unseen_double_fallback_outage:fail": 10
+      }
     },
     "numeric_only_ablation": {
       "tasks": 40,
       "completion_rate": 0.5,
-      "wasted_calls": 180
+      "wasted_calls": 180,
+      "per_family_outcomes": {
+        "unseen_graphql_pagination:ok": 10,
+        "unseen_stalled_cursor:fail": 10,
+        "unseen_rate_limited_batch:ok": 10,
+        "unseen_double_fallback_outage:fail": 10
+      }
     }
   }
 }

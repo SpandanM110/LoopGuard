@@ -40,6 +40,11 @@
 - **Runtime Evaluation of Numeric-Only & Safety-Constrained Ablations vs. Rule Baseline & Deployed Full Model (why we retained the deployed model):**
   - **60 known-family tasks (`12 families x 5 seeds`):** `deployed_full` (`100.00%` completion, `52` wasted) > `safety_constrained_learned` (`91.67%` completion, `87` wasted) > `numeric_only_ablation` (`86.67%` completion, `128` wasted) > `rule_based` (`83.33%` completion, `107` wasted).
   - **40 unseen tool-schema tasks (`unseen_scenarios.py`):** `rule_based` (`50.00%`, `100` wasted), `deployed_full` (`50.00%`, `170` wasted), `numeric_only_ablation` (`50.00%`, `180` wasted), `safety_constrained_learned` (`25.00%`, `180` wasted — overriding `CONTINUE` at `consecutive_errors >= 3` inside the wrapper re-introduced rule-like brittleness on delayed retry tasks).
+  - **Per-family unseen-schema breakdown (10 seeds each):** Both `rule_based` and `deployed_full` solve `20/40` (`50.00%`) on *complementary* failure modes:
+    - `unseen_graphql_pagination`: `rule_based` `10/10`, `deployed_full` `10/10`.
+    - `unseen_stalled_cursor`: `rule_based` `10/10` (`RETRY_MODIFIED`), `deployed_full` `0/10` (`budget_exhausted`).
+    - `unseen_rate_limited_batch`: `rule_based` `0/10` (switched & stopped too early), `deployed_full` `10/10` (waited out rate-limit retries).
+    - `unseen_double_fallback_outage`: `rule_based` `0/10`, `deployed_full` `0/10`.
 - **Leave-Two-Families-Out (`delayed_recovery_retry` + `polling_changing_state`):** `0/82` (`0.00%`)
 - **Root-Cause Diagnosis:**
   1. TF-IDF n-grams on task wording caused family-phrasing memorization, hurting cross-family transfer, yet numeric trajectory features alone still suffer when an action class (`REPLAN`, `ASK_HUMAN`) or edge case (`polling`, `pagination`) is absent from the remaining training families and slightly degrade runtime completion/efficiency on known families (`86.67%` vs `100%`).

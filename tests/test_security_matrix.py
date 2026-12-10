@@ -1340,6 +1340,101 @@ def test_fail_closed_when_approval_metadata_missing_empty_or_persisted_mismatch(
     assert saver.get_highest_fencing_generation("acc_fc") == 0
 
 
+def test_approval_hmac_integrity_blocks_forged_or_missing_signature(tmp_path: Path) -> None:
+    """Keyed HMAC-SHA256 binds approval_request_id, task, tool, fingerprint, target, and expiry."""
+    from examples.external_service_demo import DownstreamLedgerService
+    from loopguard.adapters.durable_checkpoint import SQLiteCheckpointSaver
+
+    runtime_db = str(tmp_path / "hmac_rt.db")
+    ledger = DownstreamLedgerService(tmp_path / "hmac_ledger.db")
+    saver = SQLiteCheckpointSaver(runtime_db)
+    exec_calls: list[dict[str, Any]] = []
+
+    class _Agent:
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "execute_sensitive_action", {"target_id": "acc_hmac"}
+
+        def apply_recovery(self, action: str, suggested_args: Any = None, suggested_tool: Any = None) -> None:
+            pass
+
+    def executor(
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+        fencing_token: int | None = None,
+    ) -> dict[str, Any]:
+        exec_calls.append(dict(args))
+        return ledger.execute(tool_name, args, idempotency_key=idempotency_key, fencing_token=fencing_token)
+
+    def _mk_runner() -> LoopGuardLangGraphRunner:
+        return LoopGuardLangGraphRunner(
+            policy=RuleBasedPolicy(),
+            approved_tools={"execute_sensitive_action"},
+            tool_arg_schemas={"execute_sensitive_action": {"required": ["target_id"], "allowed_keys": ["target_id"]}},
+            authorized_operators={"alice_admin"},
+            operator_token_verifier=lambda actor, tok: actor == "alice_admin" and tok == "prod-tok",
+            production_mode=True,
+            use_human_interrupt=True,
+            durable_db_path=runtime_db,
+            approval_hmac_secret="super-secret-hmac-key",
+        )
+
+    runner = _mk_runner()
+
+    # 1. Forged persisted HMAC rejected after restart with 0 calls and 0 generations
+    runner.run(
+        task_id="hmac_bad_1",
+        task="Purge acc_hmac",
+        agent=_Agent(),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_hmac"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    payload = saver.load_session("hmac_bad_1")
+    assert payload is not None and payload.get("approval_hmac")
+    payload["approval_hmac"] = "0" * 64
+    saver.save_session("hmac_bad_1", payload, status="PENDING_APPROVAL")
+
+    res_bad = _mk_runner().resume(
+        "hmac_bad_1",
+        True,
+        agent=_Agent(),
+        tool_executor=executor,
+        actor="alice_admin",
+        operator_token="prod-tok",
+    )
+    assert res_bad.trajectory.termination_reason == "blocked_approval_mismatch"
+    assert len(exec_calls) == 0
+    assert saver.get_highest_fencing_generation("acc_hmac") == 0
+
+    # 2. Valid HMAC succeeds across restart and allocates generation 1
+    runner.run(
+        task_id="hmac_ok_2",
+        task="Purge acc_hmac",
+        agent=_Agent(),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_hmac"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    res_ok = _mk_runner().resume(
+        "hmac_ok_2",
+        True,
+        agent=_Agent(),
+        tool_executor=executor,
+        actor="alice_admin",
+        operator_token="prod-tok",
+    )
+    assert res_ok.trajectory.completed is True
+    assert len(exec_calls) == 1
+    assert saver.get_highest_fencing_generation("acc_hmac") == 1
+
+
+
 
 
 

@@ -205,10 +205,17 @@ def run_lofo_and_calibration(
     unseen_runtime: dict[str, dict[str, Any]] = {}
     for pname, pol in runtime_policies.items():
         suite_res = run_unseen_generalization_suite(pol, cases_per_family=10)
+        per_fam_unseen = dict(
+            Counter(
+                f"{sc.family}:{'ok' if r.trajectory.completed else 'fail'}"
+                for sc, r in suite_res
+            )
+        )
         unseen_runtime[pname] = {
             "tasks": len(suite_res),
             "completion_rate": round(sum(1 for _, r in suite_res if r.trajectory.completed) / max(1, len(suite_res)), 4),
             "wasted_calls": sum(r.wasted_calls for _, r in suite_res),
+            "per_family_outcomes": per_fam_unseen,
         }
 
     known_runtime: dict[str, dict[str, Any]] = {}
