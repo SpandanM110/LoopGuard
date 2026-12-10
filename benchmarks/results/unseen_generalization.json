@@ -1,0 +1,58 @@
+{
+  "generated_at": "2026-12-10T08:13:58.299260+00:00",
+  "total_tasks_per_config": 40,
+  "configurations": {
+    "unprotected": {
+      "total_tasks": 40,
+      "completed": 20,
+      "tcr_pct": 50.0,
+      "tcr_wilson_95": {
+        "method": "wilson_score_95",
+        "rate_pct": 50.0,
+        "ci95_low_pct": 35.2,
+        "ci95_high_pct": 64.8
+      },
+      "wasted_calls": 180,
+      "false_interventions": 0
+    },
+    "rule_based": {
+      "total_tasks": 40,
+      "completed": 20,
+      "tcr_pct": 50.0,
+      "tcr_wilson_95": {
+        "method": "wilson_score_95",
+        "rate_pct": 50.0,
+        "ci95_low_pct": 35.2,
+        "ci95_high_pct": 64.8
+      },
+      "wasted_calls": 100,
+      "false_interventions": 0
+    },
+    "rule_imitation": {
+      "total_tasks": 40,
+      "completed": 10,
+      "tcr_pct": 25.0,
+      "tcr_wilson_95": {
+        "method": "wilson_score_95",
+        "rate_pct": 25.0,
+        "ci95_low_pct": 14.19,
+        "ci95_high_pct": 40.19
+      },
+      "wasted_calls": 210,
+      "false_interventions": 0
+    },
+    "outcome_supervised": {
+      "total_tasks": 40,
+      "completed": 20,
+      "tcr_pct": 50.0,
+      "tcr_wilson_95": {
+        "method": "wilson_score_95",
+        "rate_pct": 50.0,
+        "ci95_low_pct": 35.2,
+        "ci95_high_pct": 64.8
+      },
+      "wasted_calls": 160,
+      "false_interventions": 0
+    }
+  }
+}

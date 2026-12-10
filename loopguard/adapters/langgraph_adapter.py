@@ -36,6 +36,8 @@ class AgentState(TypedDict):
     recovery_action: RecoveryAction
     recovery_reason: str
     recovery_confidence: float
+    suggested_arguments: dict[str, Any] | None
+    suggested_tool: str | None
 
     intervention_count: int
     tool_call_count: int
@@ -76,12 +78,21 @@ class LoopGuardLangGraphRunner:
         safety_config: SafetyConfig | None = None,
         progress_evaluator: ProgressEvaluator | None = None,
         approved_tools: set[str] | None = None,
-        use_human_interrupt: bool = False,
+        tool_risk_levels: dict[str, ToolRiskLevel] | None = None,
+        use_human_interrupt: bool = True,
     ) -> None:
         self.policy = policy
         self.safety_config = safety_config or SafetyConfig()
         self.progress_evaluator = progress_evaluator or DeterministicProgressEvaluator()
         self.approved_tools = approved_tools
+        self.tool_risk_levels = tool_risk_levels or {
+            "execute_sensitive_action": "destructive",
+            "unstable_api": "medium",
+            "alternative_search": "medium",
+            "batch_export_api": "medium",
+            "telemetry_stream_api": "medium",
+            "backup_warehouse_api": "medium",
+        }
         self.use_human_interrupt = use_human_interrupt
         self.feature_extractor = FeatureExtractor()
 
@@ -98,7 +109,11 @@ class LoopGuardLangGraphRunner:
     ) -> GenericRunResult:
         """Protect an arbitrary agent + tool_executor inside an explicit LangGraph StateGraph."""
         recorder = TrajectoryRecorder(task_id=task_id, task=task, max_budget=max_budget)
-        controller = SafetyController(config=self.safety_config, approved_tools=self.approved_tools)
+        controller = SafetyController(
+            config=self.safety_config,
+            approved_tools=self.approved_tools,
+            tool_risk_levels=self.tool_risk_levels,
+        )
         outcomes: list[RecoveryOutcome] = []
         eval_state: dict[str, Any] = {"seen_ids": set(), "seen_semantic_keys": set()}
         stats = {"wasted_calls": 0}
@@ -114,6 +129,27 @@ class LoopGuardLangGraphRunner:
         def execute_tool_node(state: AgentState) -> dict[str, Any]:
             tool_name = state["current_tool"]
             args = dict(state["current_args"])
+            pre_risk = controller.get_tool_risk(tool_name)
+
+            # P0: Enforce authorization and duplicate-side-effect checks BEFORE calling tool_executor
+            if not controller.is_tool_authorized(tool_name):
+                recorder.mark_terminated(f"blocked_unauthorized_tool: {tool_name}", completed=False)
+                return {
+                    "completed": False,
+                    "recovery_action": "STOP",
+                    "termination_reason": f"blocked_unauthorized_tool: {tool_name}",
+                    "messages": [{"role": "system", "content": f"Blocked unauthorized tool: {tool_name}"}],
+                }
+
+            if not controller.can_execute_tool(tool_name, args, pre_risk):
+                recorder.mark_terminated("blocked_duplicate_side_effect", completed=False)
+                return {
+                    "completed": False,
+                    "recovery_action": "STOP",
+                    "termination_reason": "blocked_duplicate_side_effect",
+                    "messages": [{"role": "system", "content": "Blocked duplicate side-effecting call"}],
+                }
+
             raw_res = tool_executor(tool_name, args)
 
             # Support either ToolExecutionResult objects or plain dicts
@@ -121,7 +157,7 @@ class LoopGuardLangGraphRunner:
                 obs = raw_res.get("observation")
                 obs_summary = str(raw_res.get("observation_summary", ""))
                 err = raw_res.get("error")
-                risk: ToolRiskLevel = raw_res.get("risk_level", "low")
+                risk: ToolRiskLevel = raw_res.get("risk_level", pre_risk)
                 res_dict = raw_res
             else:
                 obs = raw_res.observation
@@ -135,13 +171,6 @@ class LoopGuardLangGraphRunner:
                     "progress_delta": raw_res.progress_delta,
                     "task_completed": raw_res.task_completed,
                     "state_changed": getattr(raw_res, "state_changed", False),
-                }
-
-            if not controller.can_execute_tool(tool_name, args, risk):
-                return {
-                    "completed": True,
-                    "termination_reason": "blocked_duplicate_side_effect",
-                    "messages": [{"role": "system", "content": "Blocked duplicate side-effecting call"}],
                 }
 
             controller.record_tool_outcome(tool_name, args, risk, err)
@@ -197,8 +226,23 @@ class LoopGuardLangGraphRunner:
             return {"features": feats.model_dump()}
 
         def policy_node(state: AgentState) -> dict[str, Any]:
+            if state["termination_reason"].startswith("blocked_"):
+                return {
+                    "recovery_action": "STOP",
+                    "recovery_reason": state["termination_reason"],
+                    "recovery_confidence": 1.0,
+                    "suggested_arguments": None,
+                    "suggested_tool": None,
+                }
+
             if state["completed"]:
-                return {"recovery_action": "STOP", "recovery_reason": "Task completed", "recovery_confidence": 1.0}
+                return {
+                    "recovery_action": "STOP",
+                    "recovery_reason": "Task completed",
+                    "recovery_confidence": 1.0,
+                    "suggested_arguments": None,
+                    "suggested_tool": None,
+                }
 
             if state["tool_call_count"] >= state["max_budget"]:
                 recorder.mark_terminated("budget_exhausted", completed=False)
@@ -251,19 +295,32 @@ class LoopGuardLangGraphRunner:
                 "recovery_action": decision.action,
                 "recovery_reason": decision.reason,
                 "recovery_confidence": decision.confidence,
+                "suggested_arguments": decision.suggested_arguments,
+                "suggested_tool": decision.suggested_tool,
                 "intervention_count": state["intervention_count"] + (0 if decision.action == "CONTINUE" else 1),
             }
 
         def retry_modified_node(state: AgentState) -> dict[str, Any]:
-            agent.apply_recovery("RETRY_MODIFIED")
+            agent.apply_recovery(
+                "RETRY_MODIFIED",
+                suggested_args=state.get("suggested_arguments"),
+            )
             return {}
 
         def switch_tool_node(state: AgentState) -> dict[str, Any]:
-            agent.apply_recovery("SWITCH_TOOL")
+            agent.apply_recovery(
+                "SWITCH_TOOL",
+                suggested_args=state.get("suggested_arguments"),
+                suggested_tool=state.get("suggested_tool"),
+            )
             return {"tool_switch_count": state["tool_switch_count"] + 1}
 
         def replan_node(state: AgentState) -> dict[str, Any]:
-            agent.apply_recovery("REPLAN")
+            agent.apply_recovery(
+                "REPLAN",
+                suggested_args=state.get("suggested_arguments"),
+                suggested_tool=state.get("suggested_tool"),
+            )
             return {}
 
         def ask_human_node(state: AgentState) -> dict[str, Any]:
@@ -336,6 +393,8 @@ class LoopGuardLangGraphRunner:
             "recovery_action": "CONTINUE",
             "recovery_reason": "",
             "recovery_confidence": 1.0,
+            "suggested_arguments": None,
+            "suggested_tool": None,
             "intervention_count": 0,
             "tool_call_count": 0,
             "tool_switch_count": 0,
@@ -382,16 +441,21 @@ class LoopGuardLangGraphRunner:
 
         tools = MockToolSuite(scenario.tool_config)
         agent = ScriptedScenarioAgent(scenario)
-        generic = self.run(
-            task_id=scenario.task_id,
-            task=scenario.task,
-            agent=agent,
-            tool_executor=tools.execute,
-            initial_tool=scenario.initial_tool,
-            initial_args=scenario.initial_arguments,
-            available_actions=list(scenario.available_actions),
-            max_budget=scenario.max_budget,
-        )
+        prev_interrupt = self.use_human_interrupt
+        self.use_human_interrupt = False  # Simulation mode auto-approves ASK_HUMAN
+        try:
+            generic = self.run(
+                task_id=scenario.task_id,
+                task=scenario.task,
+                agent=agent,
+                tool_executor=tools.execute,
+                initial_tool=scenario.initial_tool,
+                initial_args=scenario.initial_arguments,
+                available_actions=list(scenario.available_actions),
+                max_budget=scenario.max_budget,
+            )
+        finally:
+            self.use_human_interrupt = prev_interrupt
         generic.trajectory.scenario_family = scenario.scenario_family
         generic.trajectory.split_group = f"seed_{scenario.seed:03d}"
 

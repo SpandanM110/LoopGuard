@@ -24,12 +24,24 @@ class SafetyController:
         self,
         config: SafetyConfig | None = None,
         approved_tools: set[str] | None = None,
+        tool_risk_levels: dict[str, ToolRiskLevel] | None = None,
     ) -> None:
         self.config = config or SafetyConfig()
         self.validator = PolicyValidator(self.config)
         self.approved_tools = approved_tools
+        self.tool_risk_levels = tool_risk_levels or {}
         self._succeeded_side_effects: set[str] = set()
         self.audit_log: list[dict[str, Any]] = []
+
+    def get_tool_risk(self, tool_name: str) -> ToolRiskLevel:
+        """Return pre-execution risk classification for a tool."""
+        return self.tool_risk_levels.get(tool_name, "low")
+
+    def is_tool_authorized(self, tool_name: str) -> bool:
+        """Return True if tool_name is permitted by approved_tools (when configured)."""
+        if self.approved_tools is None:
+            return True
+        return tool_name in self.approved_tools
 
     def evaluate_policy_safely(
         self,

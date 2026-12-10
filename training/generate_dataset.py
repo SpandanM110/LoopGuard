@@ -109,6 +109,7 @@ def _rollout_counterfactual(
     candidate_action: RecoveryAction,
     extractor: FeatureExtractor,
     followup_policy: RuleBasedPolicy,
+    followup_mode: str = "rule_based",
 ) -> dict[str, Any]:
     """Clone simulator + agent, replay prefix_actions, apply candidate_action, and measure outcome."""
     tools = MockToolSuite(scenario.tool_config)
@@ -180,8 +181,10 @@ def _rollout_counterfactual(
                 break
         else:
             feats = extractor.extract(recorder.trajectory, tool_switch_count=tool_switches, intervention_count=interventions)
-            # When evaluating CONTINUE on transient errors, allow up to 3 consecutive retries before fallback
-            if candidate_action == "CONTINUE" and 0 < feats.consecutive_errors <= 3 and feats.remaining_budget >= 2:
+            if followup_mode == "greedy_continue":
+                act = "CONTINUE"
+            elif candidate_action == "CONTINUE" and 0 < feats.consecutive_errors <= 3 and feats.remaining_budget >= 2:
+                # When evaluating CONTINUE on transient errors, allow up to 3 consecutive retries before fallback
                 act = "CONTINUE"
             else:
                 act = followup_policy.decide(scenario.task, recorder.trajectory, feats, scenario.available_actions).action
@@ -558,6 +561,33 @@ def generate_datasets(
     assert out_groups["validation"].isdisjoint(out_groups["test"])
 
     return summary
+
+
+def measure_followup_sensitivity(seeds: int = 5) -> dict[str, Any]:
+    """Compare counterfactual labels under rule_based vs greedy_continue follow-up policies."""
+    extractor = FeatureExtractor()
+    rule_policy = RuleBasedPolicy()
+    total = 0
+    agreements = 0
+    for seed in range(seeds):
+        for family in SCENARIO_FAMILIES:
+            scenario = _customize_scenario(family, seed)
+            res_rule = [
+                _rollout_counterfactual(scenario, [], cand, extractor, rule_policy, followup_mode="rule_based")
+                for cand in ALL_ACTIONS
+            ]
+            res_greedy = [
+                _rollout_counterfactual(scenario, [], cand, extractor, rule_policy, followup_mode="greedy_continue")
+                for cand in ALL_ACTIONS
+            ]
+            total += 1
+            if _select_best_counterfactual(res_rule)["action"] == _select_best_counterfactual(res_greedy)["action"]:
+                agreements += 1
+    return {
+        "evaluated_prefixes": total,
+        "agreements": agreements,
+        "agreement_rate_pct": round(agreements / total * 100.0, 2) if total else 0.0,
+    }
 
 
 def main() -> None:

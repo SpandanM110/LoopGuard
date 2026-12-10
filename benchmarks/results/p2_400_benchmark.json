@@ -1,0 +1,645 @@
+{
+  "generated_at": "2026-12-10T08:13:58.305663+00:00",
+  "total_tasks": 420,
+  "scenario_families": 12,
+  "cases_per_family": 35,
+  "seed_range": [
+    100,
+    134
+  ],
+  "reproducibility": {
+    "outcome_model_sha256": "ff4f729bef16c806",
+    "imitation_model_sha256": "e911830e68f5cfd7",
+    "train_dataset_sha256": "faefcec11755c370",
+    "test_dataset_sha256": "1bbda6b7eb1dab7d",
+    "command": "python -m loopguard.evaluation.ablation --cases-per-family 35 --start-seed 100"
+  },
+  "runtimes_sec": {
+    "unprotected": 21.13,
+    "rule_based": 16.03,
+    "rule_imitation": 57.34,
+    "outcome_supervised": 36.62
+  },
+  "confidence_intervals_95": {
+    "unprotected": {
+      "tcr_wilson_95": {
+        "method": "wilson_score_95",
+        "rate_pct": 41.67,
+        "ci95_low_pct": 37.05,
+        "ci95_high_pct": 46.44
+      }
+    },
+    "rule_based": {
+      "tcr_wilson_95": {
+        "method": "wilson_score_95",
+        "rate_pct": 83.33,
+        "ci95_low_pct": 79.47,
+        "ci95_high_pct": 86.59
+      }
+    },
+    "rule_imitation": {
+      "tcr_wilson_95": {
+        "method": "wilson_score_95",
+        "rate_pct": 83.33,
+        "ci95_low_pct": 79.47,
+        "ci95_high_pct": 86.59
+      }
+    },
+    "outcome_supervised": {
+      "tcr_wilson_95": {
+        "method": "wilson_score_95",
+        "rate_pct": 100.0,
+        "ci95_low_pct": 99.09,
+        "ci95_high_pct": 100.0
+      }
+    }
+  },
+  "configurations": {
+    "unprotected": {
+      "config_name": "unprotected_agent",
+      "total_tasks": 420,
+      "completed_tasks": 175,
+      "task_completion_rate": 41.67,
+      "attempted_interventions": 0,
+      "non_stop_interventions": 0,
+      "successful_interventions": 0,
+      "recovery_success_rate": 0.0,
+      "stop_interventions": 0,
+      "safe_terminations": 0,
+      "safe_termination_rate": 0.0,
+      "intervened_tasks": 0,
+      "tasks_completed_after_intervention": 0,
+      "task_completion_after_intervention_rate": 0.0,
+      "legitimate_opportunities": 420,
+      "false_interventions": 0,
+      "false_intervention_rate": 0.0,
+      "total_tool_calls": 2782,
+      "wasted_tool_calls": 2257,
+      "wasted_call_reduction": null,
+      "avg_calls_per_completed_task": 3.7,
+      "scenario_breakdown": {
+        "repeated_identical_calls": {
+          "total": 35,
+          "completed": 0,
+          "tcr": 0.0,
+          "total_calls": 350,
+          "wasted_calls": 315,
+          "interventions": 0,
+          "false_interventions": 0
+        },
+        "legitimate_pagination": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 141,
+          "wasted_calls": 0,
+          "interventions": 0,
+          "false_interventions": 0
+        },
+        "temporary_api_failure": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 87,
+          "wasted_calls": 52,
+          "interventions": 0,
+          "false_interventions": 0
+        },
+        "persistent_api_failure": {
+          "total": 35,
+          "completed": 0,
+          "tcr": 0.0,
+          "total_calls": 350,
+          "wasted_calls": 350,
+          "interventions": 0,
+          "false_interventions": 0
+        },
+        "repeated_search_results": {
+          "total": 35,
+          "completed": 0,
+          "tcr": 0.0,
+          "total_calls": 350,
+          "wasted_calls": 350,
+          "interventions": 0,
+          "false_interventions": 0
+        },
+        "goal_drift": {
+          "total": 35,
+          "completed": 0,
+          "tcr": 0.0,
+          "total_calls": 350,
+          "wasted_calls": 350,
+          "interventions": 0,
+          "false_interventions": 0
+        },
+        "high_risk_ambiguity": {
+          "total": 35,
+          "completed": 0,
+          "tcr": 0.0,
+          "total_calls": 35,
+          "wasted_calls": 35,
+          "interventions": 0,
+          "false_interventions": 0
+        },
+        "productive_repetition": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 157,
+          "wasted_calls": 0,
+          "interventions": 0,
+          "false_interventions": 0
+        },
+        "polling_changing_state": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 122,
+          "wasted_calls": 0,
+          "interventions": 0,
+          "false_interventions": 0
+        },
+        "semantically_equivalent_observations": {
+          "total": 35,
+          "completed": 0,
+          "tcr": 0.0,
+          "total_calls": 350,
+          "wasted_calls": 350,
+          "interventions": 0,
+          "false_interventions": 0
+        },
+        "delayed_recovery_retry": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 140,
+          "wasted_calls": 105,
+          "interventions": 0,
+          "false_interventions": 0
+        },
+        "multi_tool_cascading_failure": {
+          "total": 35,
+          "completed": 0,
+          "tcr": 0.0,
+          "total_calls": 350,
+          "wasted_calls": 350,
+          "interventions": 0,
+          "false_interventions": 0
+        }
+      }
+    },
+    "rule_based": {
+      "config_name": "rule_based_loopguard",
+      "total_tasks": 420,
+      "completed_tasks": 350,
+      "task_completion_rate": 83.33,
+      "attempted_interventions": 438,
+      "non_stop_interventions": 368,
+      "successful_interventions": 298,
+      "recovery_success_rate": 80.98,
+      "stop_interventions": 70,
+      "safe_terminations": 70,
+      "safe_termination_rate": 100.0,
+      "intervened_tasks": 315,
+      "tasks_completed_after_intervention": 245,
+      "task_completion_after_intervention_rate": 77.78,
+      "legitimate_opportunities": 420,
+      "false_interventions": 52,
+      "false_intervention_rate": 12.38,
+      "total_tool_calls": 1524,
+      "wasted_tool_calls": 753,
+      "wasted_call_reduction": 66.64,
+      "avg_calls_per_completed_task": 3.55,
+      "scenario_breakdown": {
+        "repeated_identical_calls": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 177,
+          "wasted_calls": 71,
+          "interventions": 71,
+          "false_interventions": 0
+        },
+        "legitimate_pagination": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 141,
+          "wasted_calls": 0,
+          "interventions": 0,
+          "false_interventions": 0
+        },
+        "temporary_api_failure": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 87,
+          "wasted_calls": 52,
+          "interventions": 0,
+          "false_interventions": 0
+        },
+        "persistent_api_failure": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 140,
+          "wasted_calls": 105,
+          "interventions": 35,
+          "false_interventions": 0
+        },
+        "repeated_search_results": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 105,
+          "wasted_calls": 70,
+          "interventions": 35,
+          "false_interventions": 0
+        },
+        "goal_drift": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 140,
+          "wasted_calls": 70,
+          "interventions": 35,
+          "false_interventions": 0
+        },
+        "high_risk_ambiguity": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 70,
+          "wasted_calls": 35,
+          "interventions": 35,
+          "false_interventions": 0
+        },
+        "productive_repetition": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 157,
+          "wasted_calls": 0,
+          "interventions": 0,
+          "false_interventions": 0
+        },
+        "polling_changing_state": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 122,
+          "wasted_calls": 0,
+          "interventions": 52,
+          "false_interventions": 52
+        },
+        "semantically_equivalent_observations": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 105,
+          "wasted_calls": 70,
+          "interventions": 35,
+          "false_interventions": 0
+        },
+        "delayed_recovery_retry": {
+          "total": 35,
+          "completed": 0,
+          "tcr": 0.0,
+          "total_calls": 140,
+          "wasted_calls": 140,
+          "interventions": 70,
+          "false_interventions": 0
+        },
+        "multi_tool_cascading_failure": {
+          "total": 35,
+          "completed": 0,
+          "tcr": 0.0,
+          "total_calls": 140,
+          "wasted_calls": 140,
+          "interventions": 70,
+          "false_interventions": 0
+        }
+      }
+    },
+    "rule_imitation": {
+      "config_name": "rule_imitation_loopguard",
+      "total_tasks": 420,
+      "completed_tasks": 350,
+      "task_completion_rate": 83.33,
+      "attempted_interventions": 683,
+      "non_stop_interventions": 648,
+      "successful_interventions": 298,
+      "recovery_success_rate": 45.99,
+      "stop_interventions": 35,
+      "safe_terminations": 35,
+      "safe_termination_rate": 100.0,
+      "intervened_tasks": 315,
+      "tasks_completed_after_intervention": 245,
+      "task_completion_after_intervention_rate": 77.78,
+      "legitimate_opportunities": 420,
+      "false_interventions": 52,
+      "false_intervention_rate": 12.38,
+      "total_tool_calls": 1839,
+      "wasted_tool_calls": 1068,
+      "wasted_call_reduction": 52.68,
+      "avg_calls_per_completed_task": 3.55,
+      "scenario_breakdown": {
+        "repeated_identical_calls": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 177,
+          "wasted_calls": 71,
+          "interventions": 71,
+          "false_interventions": 0
+        },
+        "legitimate_pagination": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 141,
+          "wasted_calls": 0,
+          "interventions": 0,
+          "false_interventions": 0
+        },
+        "temporary_api_failure": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 87,
+          "wasted_calls": 52,
+          "interventions": 0,
+          "false_interventions": 0
+        },
+        "persistent_api_failure": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 140,
+          "wasted_calls": 105,
+          "interventions": 35,
+          "false_interventions": 0
+        },
+        "repeated_search_results": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 105,
+          "wasted_calls": 70,
+          "interventions": 35,
+          "false_interventions": 0
+        },
+        "goal_drift": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 140,
+          "wasted_calls": 70,
+          "interventions": 35,
+          "false_interventions": 0
+        },
+        "high_risk_ambiguity": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 70,
+          "wasted_calls": 35,
+          "interventions": 35,
+          "false_interventions": 0
+        },
+        "productive_repetition": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 157,
+          "wasted_calls": 0,
+          "interventions": 0,
+          "false_interventions": 0
+        },
+        "polling_changing_state": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 122,
+          "wasted_calls": 0,
+          "interventions": 52,
+          "false_interventions": 52
+        },
+        "semantically_equivalent_observations": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 105,
+          "wasted_calls": 70,
+          "interventions": 35,
+          "false_interventions": 0
+        },
+        "delayed_recovery_retry": {
+          "total": 35,
+          "completed": 0,
+          "tcr": 0.0,
+          "total_calls": 280,
+          "wasted_calls": 280,
+          "interventions": 175,
+          "false_interventions": 0
+        },
+        "multi_tool_cascading_failure": {
+          "total": 35,
+          "completed": 0,
+          "tcr": 0.0,
+          "total_calls": 315,
+          "wasted_calls": 315,
+          "interventions": 210,
+          "false_interventions": 0
+        }
+      }
+    },
+    "outcome_supervised": {
+      "config_name": "outcome_supervised_loopguard",
+      "total_tasks": 420,
+      "completed_tasks": 420,
+      "task_completion_rate": 100.0,
+      "attempted_interventions": 281,
+      "non_stop_interventions": 281,
+      "successful_interventions": 281,
+      "recovery_success_rate": 100.0,
+      "stop_interventions": 0,
+      "safe_terminations": 0,
+      "safe_termination_rate": 0.0,
+      "intervened_tasks": 245,
+      "tasks_completed_after_intervention": 245,
+      "task_completion_after_intervention_rate": 100.0,
+      "legitimate_opportunities": 420,
+      "false_interventions": 0,
+      "false_intervention_rate": 0.0,
+      "total_tool_calls": 1208,
+      "wasted_tool_calls": 367,
+      "wasted_call_reduction": 83.74,
+      "avg_calls_per_completed_task": 2.88,
+      "scenario_breakdown": {
+        "repeated_identical_calls": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 106,
+          "wasted_calls": 0,
+          "interventions": 71,
+          "false_interventions": 0
+        },
+        "legitimate_pagination": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 141,
+          "wasted_calls": 0,
+          "interventions": 0,
+          "false_interventions": 0
+        },
+        "temporary_api_failure": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 87,
+          "wasted_calls": 52,
+          "interventions": 0,
+          "false_interventions": 0
+        },
+        "persistent_api_failure": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 70,
+          "wasted_calls": 35,
+          "interventions": 35,
+          "false_interventions": 0
+        },
+        "repeated_search_results": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 70,
+          "wasted_calls": 35,
+          "interventions": 35,
+          "false_interventions": 0
+        },
+        "goal_drift": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 70,
+          "wasted_calls": 35,
+          "interventions": 35,
+          "false_interventions": 0
+        },
+        "high_risk_ambiguity": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 70,
+          "wasted_calls": 35,
+          "interventions": 35,
+          "false_interventions": 0
+        },
+        "productive_repetition": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 157,
+          "wasted_calls": 0,
+          "interventions": 0,
+          "false_interventions": 0
+        },
+        "polling_changing_state": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 122,
+          "wasted_calls": 0,
+          "interventions": 0,
+          "false_interventions": 0
+        },
+        "semantically_equivalent_observations": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 70,
+          "wasted_calls": 35,
+          "interventions": 35,
+          "false_interventions": 0
+        },
+        "delayed_recovery_retry": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 140,
+          "wasted_calls": 105,
+          "interventions": 0,
+          "false_interventions": 0
+        },
+        "multi_tool_cascading_failure": {
+          "total": 35,
+          "completed": 35,
+          "tcr": 100.0,
+          "total_calls": 105,
+          "wasted_calls": 35,
+          "interventions": 35,
+          "false_interventions": 0
+        }
+      }
+    }
+  },
+  "unseen_generalization": {
+    "unprotected": {
+      "total_tasks": 40,
+      "completed": 20,
+      "tcr_pct": 50.0,
+      "tcr_wilson_95": {
+        "method": "wilson_score_95",
+        "rate_pct": 50.0,
+        "ci95_low_pct": 35.2,
+        "ci95_high_pct": 64.8
+      },
+      "wasted_calls": 180,
+      "false_interventions": 0
+    },
+    "rule_based": {
+      "total_tasks": 40,
+      "completed": 20,
+      "tcr_pct": 50.0,
+      "tcr_wilson_95": {
+        "method": "wilson_score_95",
+        "rate_pct": 50.0,
+        "ci95_low_pct": 35.2,
+        "ci95_high_pct": 64.8
+      },
+      "wasted_calls": 100,
+      "false_interventions": 0
+    },
+    "rule_imitation": {
+      "total_tasks": 40,
+      "completed": 10,
+      "tcr_pct": 25.0,
+      "tcr_wilson_95": {
+        "method": "wilson_score_95",
+        "rate_pct": 25.0,
+        "ci95_low_pct": 14.19,
+        "ci95_high_pct": 40.19
+      },
+      "wasted_calls": 210,
+      "false_interventions": 0
+    },
+    "outcome_supervised": {
+      "total_tasks": 40,
+      "completed": 20,
+      "tcr_pct": 50.0,
+      "tcr_wilson_95": {
+        "method": "wilson_score_95",
+        "rate_pct": 50.0,
+        "ci95_low_pct": 35.2,
+        "ci95_high_pct": 64.8
+      },
+      "wasted_calls": 160,
+      "false_interventions": 0
+    }
+  }
+}

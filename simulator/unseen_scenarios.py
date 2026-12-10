@@ -206,7 +206,7 @@ def run_unseen_generalization_suite(
 ) -> list[tuple[UnseenScenario, GenericRunResult]]:
     """Run all unseen generalization scenarios under the given policy."""
     scenarios = generate_unseen_scenarios(cases_per_family=cases_per_family)
-    runner = LoopGuardLangGraphRunner(policy=policy)
+    runner = LoopGuardLangGraphRunner(policy=policy, use_human_interrupt=False)
     results: list[tuple[UnseenScenario, GenericRunResult]] = []
     for sc in scenarios:
         res = runner.run(

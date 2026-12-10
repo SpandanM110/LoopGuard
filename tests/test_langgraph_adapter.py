@@ -5,8 +5,9 @@ from typing import Any
 from loopguard.adapters.langgraph_adapter import LoopGuardLangGraphRunner
 from loopguard.monitoring.progress import DeterministicProgressEvaluator
 from loopguard.policy.model_policy import LearnedModelPolicy
+from loopguard.policy.interface import RecoveryPolicy
 from loopguard.policy.rule_policy import RuleBasedPolicy
-from loopguard.schemas import RecoveryAction
+from loopguard.schemas import ProgressFeatures, RecoveryAction, RecoveryDecision, Trajectory
 from simulator.scenarios import SCENARIO_FAMILIES, generate_scenario
 from simulator.unseen_scenarios import run_unseen_generalization_suite
 
@@ -53,7 +54,7 @@ def test_langgraph_protects_arbitrary_agent_without_scenario_knowledge() -> None
             "task_completed": True,
         }
 
-    runner = LoopGuardLangGraphRunner(policy=RuleBasedPolicy())
+    runner = LoopGuardLangGraphRunner(policy=RuleBasedPolicy(), use_human_interrupt=False)
     all_actions: list[RecoveryAction] = [
         "CONTINUE", "RETRY_MODIFIED", "SWITCH_TOOL", "REPLAN", "ASK_HUMAN", "STOP"
     ]
@@ -113,3 +114,124 @@ def test_unseen_generalization_suite_runs_without_scenario_knowledge() -> None:
     false_interventions = sum(len(r.outcomes) for sc, r in results if sc.is_legitimate_repetition)
     assert completed >= 4
     assert false_interventions == 0
+
+
+def test_blocked_unauthorized_and_duplicate_side_effect_never_invoke_executor() -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _StaticAgent:
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "forbidden_shell", {"cmd": "rm -rf /"}
+
+        def apply_recovery(self, action: str, suggested_args: dict[str, Any] | None = None, suggested_tool: str | None = None) -> None:
+            pass
+
+    def tracking_executor(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        calls.append((tool_name, args))
+        return {"observation": {"ok": True}, "progress_delta": 0.0, "task_completed": False, "risk_level": "medium"}
+
+    runner = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"query_records"},
+        use_human_interrupt=False,
+    )
+    res = runner.run(
+        task_id="sec_001",
+        task="Blocked unauthorized test",
+        agent=_StaticAgent(),
+        tool_executor=tracking_executor,
+        initial_tool="forbidden_shell",
+        initial_args={"cmd": "rm -rf /"},
+        available_actions=["CONTINUE", "STOP"],
+        max_budget=4,
+    )
+    assert len(calls) == 0
+    assert res.trajectory.completed is False
+    assert "blocked_unauthorized_tool" in (res.trajectory.termination_reason or "")
+
+    # Duplicate side-effect test: 2nd identical medium-risk call must NOT invoke executor
+    side_effect_calls: list[int] = []
+
+    class _RepeatSideEffectAgent:
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "charge_card", {"order_id": "ord_1"}
+
+        def apply_recovery(self, action: str, suggested_args: dict[str, Any] | None = None, suggested_tool: str | None = None) -> None:
+            pass
+
+    def charge_executor(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        side_effect_calls.append(1)
+        return {"observation": {"charged": True}, "progress_delta": 0.0, "task_completed": False, "risk_level": "medium"}
+
+    dup_runner = LoopGuardLangGraphRunner(
+        policy=None,
+        tool_risk_levels={"charge_card": "medium"},
+        use_human_interrupt=False,
+    )
+    dup_res = dup_runner.run(
+        task_id="sec_002",
+        task="Prevent duplicate charge",
+        agent=_RepeatSideEffectAgent(),
+        tool_executor=charge_executor,
+        initial_tool="charge_card",
+        initial_args={"order_id": "ord_1"},
+        available_actions=["CONTINUE", "STOP"],
+        max_budget=4,
+    )
+    assert len(side_effect_calls) == 1
+    assert dup_res.trajectory.termination_reason == "blocked_duplicate_side_effect"
+
+
+def test_recovery_suggested_arguments_and_tool_are_forwarded_to_agent() -> None:
+    received: list[tuple[str, dict[str, Any] | None, str | None]] = []
+
+    class _SuggestingPolicy(RecoveryPolicy):
+        def decide(self, task: str, trajectory: Trajectory, features: ProgressFeatures, available_actions: list[RecoveryAction]) -> RecoveryDecision:
+            if len(trajectory.events) == 1:
+                return RecoveryDecision(
+                    action="RETRY_MODIFIED",
+                    confidence=0.95,
+                    reason="Suggest page 2",
+                    suggested_arguments={"page": 2},
+                )
+            return RecoveryDecision(
+                action="SWITCH_TOOL",
+                confidence=0.95,
+                reason="Suggest backup_tool",
+                suggested_tool="backup_tool",
+                suggested_arguments={"mode": "fast"},
+            )
+
+    class _RecordingAgent:
+        def __init__(self) -> None:
+            self.tool = "primary_tool"
+            self.args: dict[str, Any] = {"page": 1}
+
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return self.tool, dict(self.args)
+
+        def apply_recovery(self, action: str, suggested_args: dict[str, Any] | None = None, suggested_tool: str | None = None) -> None:
+            received.append((action, suggested_args, suggested_tool))
+            if suggested_tool:
+                self.tool = suggested_tool
+            if suggested_args:
+                self.args = dict(suggested_args)
+
+    def executor(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        done = tool_name == "backup_tool" and args == {"mode": "fast"}
+        return {"observation": {"tool": tool_name, "args": args}, "progress_delta": 1.0 if done else 0.0, "task_completed": done}
+
+    runner = LoopGuardLangGraphRunner(policy=_SuggestingPolicy(), use_human_interrupt=False)
+    res = runner.run(
+        task_id="prop_001",
+        task="Test recovery propagation",
+        agent=_RecordingAgent(),
+        tool_executor=executor,
+        initial_tool="primary_tool",
+        initial_args={"page": 1},
+        available_actions=["CONTINUE", "RETRY_MODIFIED", "SWITCH_TOOL", "STOP"],
+        max_budget=5,
+    )
+    assert res.trajectory.completed is True
+    assert received[0] == ("RETRY_MODIFIED", {"page": 2}, None)
+    assert received[1] == ("SWITCH_TOOL", {"mode": "fast"}, "backup_tool")

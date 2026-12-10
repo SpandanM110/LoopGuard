@@ -1,0 +1,23 @@
+{
+  "generated_at": "2026-12-10T08:14:03.395393+00:00",
+  "test_examples": 509,
+  "studies": {
+    "1_rule_vs_imitation_vs_outcome_supervised": {
+      "rule_based_accuracy": 0.4715,
+      "rule_imitation_accuracy": 0.4715,
+      "outcome_supervised_accuracy": 1.0,
+      "rule_based_fir_pct": 16.42,
+      "outcome_supervised_fir_pct": 0.0
+    },
+    "2_repetition_only_vs_progress_features": {
+      "repetition_only_accuracy": 0.6483,
+      "repetition_plus_progress_accuracy": 1.0,
+      "repetition_only_fir_pct": 16.42,
+      "repetition_plus_progress_fir_pct": 0.0
+    },
+    "3_without_vs_with_outcome_counterexamples": {
+      "without_counterexamples_accuracy": 0.7367,
+      "with_counterexamples_accuracy": 1.0
+    }
+  }
+}

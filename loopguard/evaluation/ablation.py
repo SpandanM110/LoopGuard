@@ -37,16 +37,23 @@ def _sha256_file(path: str | Path) -> str | None:
     return hashlib.sha256(p.read_bytes()).hexdigest()[:16]
 
 
-def _bootstrap_ci_95(values: list[float]) -> dict[str, float]:
-    n = len(values)
-    if n == 0:
-        return {"mean": 0.0, "ci95_halfwidth": 0.0}
-    mean = sum(values) / n
-    if n == 1:
-        return {"mean": round(mean, 2), "ci95_halfwidth": 0.0}
-    var = sum((v - mean) ** 2 for v in values) / (n - 1)
-    se = math.sqrt(var / n)
-    return {"mean": round(mean, 2), "ci95_halfwidth": round(1.96 * se, 2)}
+def _wilson_ci_95(successes: int, total: int) -> dict[str, float | str]:
+    """Compute 95% Wilson score binomial confidence interval (in percentage)."""
+    if total == 0:
+        return {"method": "wilson_score_95", "rate_pct": 0.0, "ci95_low_pct": 0.0, "ci95_high_pct": 0.0}
+    z = 1.959963984540054
+    p = successes / total
+    denom = 1.0 + (z * z) / total
+    center = (p + (z * z) / (2.0 * total)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + (z * z) / (4.0 * total)) / total)) / denom
+    low = max(0.0, (center - half) * 100.0)
+    high = min(100.0, (center + half) * 100.0)
+    return {
+        "method": "wilson_score_95",
+        "rate_pct": round(p * 100.0, 2),
+        "ci95_low_pct": round(low, 2),
+        "ci95_high_pct": round(high, 2),
+    }
 
 
 def _train_ablation_pipeline(
@@ -121,18 +128,11 @@ def run_benchmark_comparison(
         ).model_dump(),
     }
 
-    # 95% confidence intervals across 5 independent seed blocks
+    # 95% Wilson score binomial confidence intervals for TCR
     ci_stats: dict[str, Any] = {}
-    block_size = max(1, cases_per_family // 5)
     for name, res_list in results_map.items():
-        block_tcrs: list[float] = []
-        for b in range(5):
-            seed_lo = start_seed + b * block_size
-            seed_hi = seed_lo + block_size
-            sub = [r for r in res_list if seed_lo <= r.scenario.seed < seed_hi]
-            if sub:
-                block_tcrs.append(sum(1 for r in sub if r.trajectory.completed) / len(sub) * 100.0)
-        ci_stats[name] = {"tcr_pct_ci95": _bootstrap_ci_95(block_tcrs)}
+        comp = sum(1 for r in res_list if r.trajectory.completed)
+        ci_stats[name] = {"tcr_wilson_95": _wilson_ci_95(comp, len(res_list))}
 
     # Unseen generalization suite (new tool names, schemas, and paraphrased tasks)
     unseen_summary: dict[str, Any] = {}
@@ -146,9 +146,24 @@ def run_benchmark_comparison(
             "total_tasks": total_u,
             "completed": comp_u,
             "tcr_pct": round(comp_u / total_u * 100.0, 2) if total_u else 0.0,
+            "tcr_wilson_95": _wilson_ci_95(comp_u, total_u),
             "wasted_calls": wasted_u,
             "false_interventions": false_u,
         }
+
+    unseen_out = Path("benchmarks/results/unseen_generalization.json")
+    unseen_out.parent.mkdir(parents=True, exist_ok=True)
+    unseen_out.write_text(
+        json.dumps(
+            {
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "total_tasks_per_config": 40,
+                "configurations": unseen_summary,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
 
     payload = {
         "generated_at": datetime.now(timezone.utc).isoformat(),

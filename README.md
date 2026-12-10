@@ -182,8 +182,8 @@ Evaluated inside the scenario-agnostic LangGraph runtime with **bounded 2-step r
 | Wasted Call Reduction (WCR) | — | 66.64% | 52.68% | **83.74%** |
 | False Intervention Rate (FIR) | 0.00% | 12.38% | 12.38% | **0.00%** |
 
-- **Unseen Generalization Suite (40 tasks, new tool names & schemas):** Counterfactual Outcome-Supervised achieves **50.00%** TCR (20/40) with **0 false interventions** (matching `RuleBasedPolicy`'s 50.00% and outperforming `RuleImitation`'s 25.00%).
-- **Human-in-the-Loop Note:** `LoopGuardLangGraphRunner(..., use_human_interrupt=False)` auto-approves `ASK_HUMAN` in deterministic simulations; set `use_human_interrupt=True` in production to pause execution via LangGraph `interrupt(...)` until real human authorization is received.
+- **Unseen Generalization Suite (40 tasks, new tool names & schemas):** Counterfactual Outcome-Supervised achieves **50.00%** TCR (`[35.20%, 64.80%]` Wilson 95% CI) with **0 false interventions** (matching `RuleBasedPolicy`'s 50.00% TCR and outperforming `RuleImitation`'s 25.00%, though `RuleBasedPolicy` uses fewer wasted calls at 100 vs. 160; see [`benchmarks/results/unseen_generalization.json`](benchmarks/results/unseen_generalization.json)).
+- **Human-in-the-Loop Default:** `LoopGuardLangGraphRunner` defaults to `use_human_interrupt=True` (failing closed via LangGraph `interrupt(...)` until real human authorization is received); simulation runners explicitly opt into `use_human_interrupt=False` for deterministic benchmarking.
 
 See [`BENCHMARK.md`](BENCHMARK.md) and [`EXPERIMENTS.md`](EXPERIMENTS.md) for reproducibility hashes, 95% confidence intervals, and ablation studies.
 
