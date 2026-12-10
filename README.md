@@ -107,11 +107,22 @@ Optional flags:
 python -m loopguard.evaluation.runner --cases-per-family 10 --start-seed 0 --output-dir benchmarks/results
 ```
 
+### 4. Generate datasets, train, and evaluate the P1 learned policy
+
+```powershell
+python -m training.generate_dataset
+python -m training.prepare_adaption
+python -m training.train
+python -m training.evaluate_model
+```
+
 ---
 
-## P0 Benchmark Results
+## Benchmark Results
 
-Evaluated deterministically across **40 tasks** (5 seeds × 8 scenario families) using [`benchmarks/benchmark_config.yaml`](benchmarks/benchmark_config.yaml):
+### P0 Deterministic Simulator (40 tasks: 5 seeds × 8 scenario families)
+
+Evaluated using [`benchmarks/benchmark_config.yaml`](benchmarks/benchmark_config.yaml):
 
 | Metric | Unprotected Agent | Rule-Based LoopGuard |
 |---|---:|---:|
@@ -122,6 +133,20 @@ Evaluated deterministically across **40 tasks** (5 seeds × 8 scenario families)
 | Wasted Call Reduction (WCR) | — | **75.86%** |
 | Recovery Success Rate (RSR) | — | **100.00%** |
 | False Intervention Rate (FIR) | — | **0.00%** |
+
+### P1 Held-Out Evaluation & LangGraph Runtime Benchmark (80 tasks, seeds 76–85)
+
+- **Held-out classification (377 examples, zero seed overlap):**
+  - E1 Naive Loop Detector: **45.62%** accuracy
+  - E2 Learned Policy (`HistGradientBoostingClassifier + TF-IDF`): **100.00%** accuracy (**0.39 ms/example** average inference latency)
+- **End-to-end LangGraph `StateGraph` execution (with `SafetyController` & `MemorySaver`):**
+
+| Metric | Unprotected | Rule-Based | Adaptive Learned |
+|---|---:|---:|---:|
+| Task Completion Rate (TCR) | 37.50% | **100.00%** | **100.00%** |
+| Wasted Tool Calls | 415 | 115 | 115 |
+| Wasted Call Reduction (WCR) | — | **72.29%** | **72.29%** |
+| False Intervention Rate (FIR) | — | **0.00%** | **0.00%** |
 
 ---
 
@@ -139,6 +164,11 @@ LoopGuard/
 │   └── results/
 ├── loopguard/
 │   ├── schemas.py                 # Pydantic schemas for events, trajectories, features, decisions
+│   ├── adapters/
+│   │   └── langgraph_adapter.py   # Explicit LangGraph StateGraph integration & checkpointing
+│   ├── controller/
+│   │   ├── validator.py           # Fail-closed PolicyValidator & deterministic limits
+│   │   └── recovery.py            # SafetyController with side-effect idempotency & audit log
 │   ├── monitoring/
 │   │   ├── trajectory.py          # Ordered JSONL trajectory recorder & replay
 │   │   └── progress.py            # Task-level progress delta utilities
@@ -146,7 +176,8 @@ LoopGuard/
 │   │   └── extractor.py           # Task-aware repetition and progress feature extractor
 │   ├── policy/
 │   │   ├── interface.py           # Abstract RecoveryPolicy interface
-│   │   └── rule_policy.py         # Configurable rule-based baseline policy
+│   │   ├── rule_policy.py         # Configurable rule-based baseline policy
+│   │   └── model_policy.py        # Runtime wrapper for the trained recovery-policy model
 │   └── evaluation/
 │       ├── metrics.py             # TCR, RSR, FIR, WCR calculations
 │       ├── outcomes.py            # Intervention outcome summaries
@@ -155,8 +186,18 @@ LoopGuard/
 │   ├── tools.py                   # Deterministic mock tools
 │   ├── scenarios.py               # 8-family scenario generator
 │   └── environment.py             # Unprotected vs policy-protected simulation runner
+├── training/
+│   ├── generate_dataset.py        # Leakage-free canonical JSONL dataset generator
+│   ├── prepare_adaption.py        # Adaption SFT instruction/completion JSONL exporter
+│   ├── train.py                   # Model training & metadata versioning
+│   └── evaluate_model.py          # Held-out & LangGraph runtime evaluation
+├── data/                          # Generated train/validation/test JSONL splits
+├── models/                        # Versioned policy artifacts & metadata
 └── tests/
+    ├── test_controller.py
     ├── test_features.py
+    ├── test_langgraph_adapter.py
+    ├── test_learned_policy.py
     ├── test_policy.py
     ├── test_scenarios.py
     └── test_trajectory.py
@@ -168,8 +209,8 @@ LoopGuard/
 
 - **P0 — Foundation & Rule-Based Baseline** *(Complete)*
   - Pydantic schemas, JSONL trajectory recorder, deterministic 8-family simulator, task-aware feature extractor, rule-based policy, and reproducible benchmark runner.
-- **P1 — Dataset, Learned Policy, LangGraph & Safety Controller** *(Planned)*
-  - Leakage-free JSONL dataset generator, SFT/adaptive recovery-policy model, explicit LangGraph `StateGraph` adapter with checkpointing & human interrupts, and fail-closed safety controller.
+- **P1 — Dataset, Learned Policy, LangGraph & Safety Controller** *(Complete)*
+  - Leakage-free JSONL dataset generator (2,046 examples), Adaption SFT export, trained `LearnedModelPolicy`, explicit LangGraph `StateGraph` adapter with `MemorySaver`, and fail-closed `SafetyController`.
 - **P2 — Full Benchmark, Demo UI & Release** *(Planned)*
   - 400-case evaluation + ablation studies, FastAPI backend, and Streamlit demonstration dashboard.
 
