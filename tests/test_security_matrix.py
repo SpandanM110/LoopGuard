@@ -1434,6 +1434,127 @@ def test_approval_hmac_integrity_blocks_forged_or_missing_signature(tmp_path: Pa
     assert saver.get_highest_fencing_generation("acc_hmac") == 1
 
 
+def test_hmac_with_shortened_ttl_override_executes_once_and_rejects_expired(tmp_path: Path) -> None:
+    """Shortening approval_ttl_seconds in resume() must preserve the signed expiry HMAC while still enforcing expiry."""
+    import pytest
+    import time
+    from examples.external_service_demo import DownstreamLedgerService
+    from loopguard.adapters.durable_checkpoint import SQLiteCheckpointSaver
+
+    runtime_db = str(tmp_path / "hmac_ttl_rt.db")
+    ledger = DownstreamLedgerService(tmp_path / "hmac_ttl_ledger.db")
+    saver = SQLiteCheckpointSaver(runtime_db)
+    exec_calls: list[dict[str, Any]] = []
+
+    with pytest.raises(ValueError, match="at least 16 bytes"):
+        LoopGuardLangGraphRunner(approval_hmac_secret="short")
+
+    class _Agent:
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "execute_sensitive_action", {"target_id": "acc_ttl_hmac"}
+
+        def apply_recovery(self, action: str, suggested_args: Any = None, suggested_tool: Any = None) -> None:
+            pass
+
+    def executor(
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+        fencing_token: int | None = None,
+    ) -> dict[str, Any]:
+        exec_calls.append(dict(args))
+        return ledger.execute(tool_name, args, idempotency_key=idempotency_key, fencing_token=fencing_token)
+
+    def _mk_runner(ttl: float = 300.0) -> LoopGuardLangGraphRunner:
+        return LoopGuardLangGraphRunner(
+            policy=RuleBasedPolicy(),
+            approved_tools={"execute_sensitive_action"},
+            tool_arg_schemas={"execute_sensitive_action": {"required": ["target_id"], "allowed_keys": ["target_id"]}},
+            authorized_operators={"alice_admin"},
+            operator_token_verifier=lambda actor, tok: actor == "alice_admin" and tok == "prod-tok",
+            production_mode=True,
+            use_human_interrupt=True,
+            approval_ttl_seconds=ttl,
+            durable_db_path=runtime_db,
+            approval_hmac_secret="super-secret-hmac-key",
+        )
+
+    # 1. Created with 300s signed expiry; resumed with shortened 5.0s override -> HMAC passes and executes once
+    runner = _mk_runner(ttl=300.0)
+    runner.run(
+        task_id="hmac_short_ok",
+        task="Purge acc_ttl_hmac",
+        agent=_Agent(),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_ttl_hmac"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    res_short = _mk_runner().resume(
+        "hmac_short_ok",
+        True,
+        agent=_Agent(),
+        tool_executor=executor,
+        actor="alice_admin",
+        operator_token="prod-tok",
+        approval_ttl_seconds=5.0,
+    )
+    assert res_short.trajectory.completed is True
+    assert len(exec_calls) == 1
+    assert saver.get_highest_fencing_generation("acc_ttl_hmac") == 1
+
+    # 2. Shortened override that is already expired (-1.0s) still fails closed
+    runner.run(
+        task_id="hmac_short_exp_1",
+        task="Purge acc_ttl_hmac",
+        agent=_Agent(),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_ttl_hmac"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    res_exp_override = _mk_runner().resume(
+        "hmac_short_exp_1",
+        True,
+        agent=_Agent(),
+        tool_executor=executor,
+        actor="alice_admin",
+        operator_token="prod-tok",
+        approval_ttl_seconds=-1.0,
+    )
+    assert res_exp_override.trajectory.termination_reason == "blocked_approval_expired"
+    assert len(exec_calls) == 1
+    assert saver.get_highest_fencing_generation("acc_ttl_hmac") == 1
+
+    # 3. Expired creation-time TTL also still fails closed under HMAC
+    _mk_runner(ttl=0.05).run(
+        task_id="hmac_created_exp_2",
+        task="Purge acc_ttl_hmac",
+        agent=_Agent(),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_ttl_hmac"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    time.sleep(0.1)
+    res_exp_created = _mk_runner().resume(
+        "hmac_created_exp_2",
+        True,
+        agent=_Agent(),
+        tool_executor=executor,
+        actor="alice_admin",
+        operator_token="prod-tok",
+    )
+    assert res_exp_created.trajectory.termination_reason == "blocked_approval_expired"
+    assert len(exec_calls) == 1
+    assert saver.get_highest_fencing_generation("acc_ttl_hmac") == 1
+
+
+
 
 
 

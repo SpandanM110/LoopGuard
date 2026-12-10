@@ -602,8 +602,11 @@ def test_long_running_resume_renews_lease_and_prevents_takeover(tmp_path: Path) 
 
 
 def test_single_long_executor_call_heartbeats_lease_and_blocks_takeover(tmp_path: Path) -> None:
+    import threading
+
     db_file = str(tmp_path / "single_long_exec.db")
     exec_calls: list[str] = []
+    exec_started = threading.Event()
 
     class _SingleStepAgent:
         def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -619,7 +622,8 @@ def test_single_long_executor_call_heartbeats_lease_and_blocks_takeover(tmp_path
 
     def slow_executor(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         exec_calls.append(tool_name)
-        time.sleep(0.45)
+        exec_started.set()
+        time.sleep(0.65)
         return {
             "observation": {"done": True},
             "progress_delta": 1.0,
@@ -649,8 +653,9 @@ def test_single_long_executor_call_heartbeats_lease_and_blocks_takeover(tmp_path
     competitor_claims: list[Any] = []
 
     def _compete() -> None:
+        assert exec_started.wait(timeout=5.0)
         saver = SQLiteCheckpointSaver(db_file)
-        for delay in (0.18, 0.16):
+        for delay in (0.20, 0.22):
             time.sleep(delay)
             competitor_claims.append(saver.claim_session_for_resume("single_long_1", lease_seconds=5.0))
 
@@ -659,7 +664,7 @@ def test_single_long_executor_call_heartbeats_lease_and_blocks_takeover(tmp_path
         res = runner.resume(
             "single_long_1",
             approved=True,
-            lease_seconds=0.15,
+            lease_seconds=0.30,
         )
         comp_fut.result()
 

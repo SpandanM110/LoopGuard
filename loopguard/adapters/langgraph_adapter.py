@@ -142,6 +142,7 @@ class AgentState(TypedDict):
     approval_actor: str | None
     approval_requested_at: float | None
     approval_expires_at: float | None
+    approval_resume_deadline_at: float | None
     approval_request_id: str | None
     approval_hmac: str | None
     idempotency_key: str | None
@@ -211,6 +212,14 @@ class LoopGuardLangGraphRunner:
                 raise ValueError(
                     f"production_mode=True requires argument schemas for every approved tool; missing: {missing_schemas}"
                 )
+        if approval_hmac_secret is not None:
+            sec_bytes = (
+                approval_hmac_secret.encode("utf-8")
+                if isinstance(approval_hmac_secret, str)
+                else approval_hmac_secret
+            )
+            if len(sec_bytes) < 16:
+                raise ValueError("approval_hmac_secret must be at least 16 bytes")
         self.policy = policy
         self.safety_config = safety_config or SafetyConfig()
         self.progress_evaluator = progress_evaluator or DeterministicProgressEvaluator()
@@ -411,7 +420,9 @@ class LoopGuardLangGraphRunner:
                             "messages": [{"role": "system", "content": "Missing or empty approved tool metadata"}],
                         }
                 exp = state.get("approval_expires_at")
-                if exp is not None and time.time() > float(exp):
+                resume_dl = state.get("approval_resume_deadline_at")
+                now_ts = time.time()
+                if (exp is not None and now_ts > float(exp)) or (resume_dl is not None and now_ts > float(resume_dl)):
                     recorder.mark_terminated("blocked_approval_expired", completed=False)
                     return {
                         "pre_check_route": "stop",
@@ -772,6 +783,7 @@ class LoopGuardLangGraphRunner:
                     "approval_actor": None,
                     "approval_requested_at": None,
                     "approval_expires_at": None,
+                    "approval_resume_deadline_at": None,
                     "approval_request_id": None,
                     "approval_hmac": None,
                 }
@@ -788,6 +800,7 @@ class LoopGuardLangGraphRunner:
                 "approval_actor": None,
                 "approval_requested_at": None,
                 "approval_expires_at": None,
+                "approval_resume_deadline_at": None,
                 "approval_request_id": None,
                 "approval_hmac": None,
             }
@@ -926,7 +939,8 @@ class LoopGuardLangGraphRunner:
 
         def ask_human_node(state: AgentState) -> dict[str, Any]:
             actor: str | None = None
-            expires_at: float | None = state.get("approval_expires_at")
+            signed_expires_at: float | None = state.get("approval_expires_at")
+            resume_deadline_at: float | None = None
             if interrupt_enabled:
                 raw_reply = interrupt(
                     {
@@ -937,7 +951,7 @@ class LoopGuardLangGraphRunner:
                         "target": _extract_target(state["current_args"]),
                         "fingerprint": state.get("approved_call_fingerprint"),
                         "requested_at": state.get("approval_requested_at"),
-                        "expires_at": expires_at,
+                        "expires_at": signed_expires_at,
                         "request_id": state.get("approval_request_id"),
                         "approval_hmac": state.get("approval_hmac"),
                     }
@@ -945,9 +959,10 @@ class LoopGuardLangGraphRunner:
                 if isinstance(raw_reply, dict):
                     approved = bool(raw_reply.get("approved", False))
                     actor = raw_reply.get("actor")
-                    if raw_reply.get("expires_at") is not None:
-                        reply_exp = float(raw_reply["expires_at"])
-                        expires_at = min(float(expires_at), reply_exp) if expires_at is not None else reply_exp
+                    if raw_reply.get("resume_deadline_at") is not None:
+                        resume_deadline_at = float(raw_reply["resume_deadline_at"])
+                    elif raw_reply.get("expires_at") is not None:
+                        resume_deadline_at = float(raw_reply["expires_at"])
                 else:
                     approved = bool(raw_reply)
             else:
@@ -963,7 +978,8 @@ class LoopGuardLangGraphRunner:
                     "target": _extract_target(state["current_args"]),
                     "fingerprint": state.get("approved_call_fingerprint"),
                     "requested_at": state.get("approval_requested_at"),
-                    "expires_at": expires_at,
+                    "expires_at": signed_expires_at,
+                    "resume_deadline_at": resume_deadline_at,
                 }
             )
 
@@ -973,7 +989,7 @@ class LoopGuardLangGraphRunner:
                     "human_approved": True,
                     "approval_status": "APPROVED",
                     "approval_actor": actor,
-                    "approval_expires_at": expires_at,
+                    "approval_resume_deadline_at": resume_deadline_at,
                 }
 
             recorder.mark_terminated("human_rejected", completed=False)
@@ -981,7 +997,7 @@ class LoopGuardLangGraphRunner:
                 "human_approved": False,
                 "approval_status": "REJECTED",
                 "approval_actor": actor,
-                "approval_expires_at": expires_at,
+                "approval_resume_deadline_at": resume_deadline_at,
                 "termination_reason": "human_rejected",
                 "recovery_action": "STOP",
             }
@@ -1144,6 +1160,7 @@ class LoopGuardLangGraphRunner:
             "approval_actor": None,
             "approval_requested_at": None,
             "approval_expires_at": None,
+            "approval_resume_deadline_at": None,
             "approval_request_id": None,
             "approval_hmac": None,
             "idempotency_key": None,
@@ -1376,7 +1393,7 @@ class LoopGuardLangGraphRunner:
         resume_payload = {
             "approved": bool(approved),
             "actor": actor,
-            "expires_at": effective_exp,
+            "resume_deadline_at": effective_exp,
         }
         try:
             output_state = app.invoke(Command(resume=resume_payload), config=config)

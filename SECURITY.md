@@ -26,4 +26,5 @@ LoopGuard sits between an untrusted or fallible **Agent / LLM Policy** and **Too
 
 - Local SQLite lease checks and heartbeats narrow the pre-dispatch window, but **true atomic external fencing** against a network-partitioned or GC-paused stale worker requires downstream services to validate `fencing_token` and deduplicate `idempotency_key`.
 - Without an explicit `approved_tools` allowlist in simulation mode (`strict_tool_authorization=False`), tool allowlisting is relaxed; production deployments must keep `strict_tool_authorization=True`.
+- Keyed approval HMAC (`approval_hmac_secret`, >= 16 bytes loaded from environment/secret manager) is optional in `production_mode=True`; without it, persisted approval records rely solely on state/SQLite consistency rather than cryptographic tamper detection. Rotating `approval_hmac_secret` invalidates outstanding pending approvals signed by the previous key. The operator audit trail remains authoritative for approving `actor` identity.
 - Trajectory JSON logs should not be fed raw secrets by tool executors; LoopGuard does not automatically scrub arbitrary secret formats inside opaque tool observations.
