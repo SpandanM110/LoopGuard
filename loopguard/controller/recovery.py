@@ -19,27 +19,35 @@ from loopguard.schemas import (
     Trajectory,
 )
 
-IdempotencyState = Literal["UNSEEN", "IN_FLIGHT", "SUCCEEDED", "FAILED"]
+IdempotencyState = Literal["UNSEEN", "IN_FLIGHT", "SUCCEEDED", "FAILED", "IN_DOUBT"]
 
 
 class InMemoryIdempotencyStore:
-    """Thread-safe atomic reservation store (UNSEEN -> IN_FLIGHT -> SUCCEEDED/FAILED)."""
+    """Thread-safe atomic reservation store (UNSEEN -> IN_FLIGHT -> SUCCEEDED/FAILED/IN_DOUBT)."""
 
     def __init__(self) -> None:
         self._states: dict[str, IdempotencyState] = {}
         self._lock = threading.Lock()
 
     def reserve(self, fingerprint: str) -> bool:
-        """Atomically reserve an unseen or previously failed fingerprint."""
+        """Atomically reserve an unseen or definitively failed fingerprint."""
         with self._lock:
             state = self._states.get(fingerprint, "UNSEEN")
-            if state in ("IN_FLIGHT", "SUCCEEDED"):
+            if state in ("IN_FLIGHT", "SUCCEEDED", "IN_DOUBT"):
                 return False
             self._states[fingerprint] = "IN_FLIGHT"
             return True
 
-    def complete(self, fingerprint: str, succeeded: bool) -> None:
-        """Mark an in-flight reservation as SUCCEEDED or FAILED."""
+    def complete(self, fingerprint: str, succeeded: bool, uncertain: bool = False) -> None:
+        """Mark an in-flight reservation as SUCCEEDED, IN_DOUBT, or FAILED."""
+        with self._lock:
+            if uncertain:
+                self._states[fingerprint] = "IN_DOUBT"
+            else:
+                self._states[fingerprint] = "SUCCEEDED" if succeeded else "FAILED"
+
+    def reconcile(self, fingerprint: str, succeeded: bool) -> None:
+        """Explicitly reconcile an IN_DOUBT operation after external verification."""
         with self._lock:
             self._states[fingerprint] = "SUCCEEDED" if succeeded else "FAILED"
 
@@ -49,48 +57,85 @@ class InMemoryIdempotencyStore:
 
 
 class SQLiteIdempotencyStore:
-    """Durable SQLite-backed atomic reservation store shared across restarts."""
+    """Durable SQLite-backed atomic reservation store using explicit BEGIN IMMEDIATE."""
 
     def __init__(self, db_path: str | Path = ".loopguard_idempotency.db") -> None:
         self.db_path = str(db_path)
         self._lock = threading.Lock()
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS idempotency (fingerprint TEXT PRIMARY KEY, state TEXT NOT NULL)"
             )
 
     def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(self.db_path, isolation_level="IMMEDIATE")
+        return sqlite3.connect(self.db_path, isolation_level=None, timeout=15.0)
 
     def reserve(self, fingerprint: str) -> bool:
-        with self._lock, self._connect() as conn:
-            row = conn.execute(
-                "SELECT state FROM idempotency WHERE fingerprint = ?", (fingerprint,)
-            ).fetchone()
-            if row is not None and row[0] in ("IN_FLIGHT", "SUCCEEDED"):
-                return False
-            conn.execute(
-                "INSERT INTO idempotency(fingerprint, state) VALUES(?, 'IN_FLIGHT') "
-                "ON CONFLICT(fingerprint) DO UPDATE SET state = 'IN_FLIGHT'",
-                (fingerprint,),
-            )
-            return True
+        """Acquire write lock via BEGIN IMMEDIATE before reading state."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT state FROM idempotency WHERE fingerprint = ?", (fingerprint,)
+                ).fetchone()
+                if row is not None and row[0] in ("IN_FLIGHT", "SUCCEEDED", "IN_DOUBT"):
+                    conn.execute("ROLLBACK")
+                    return False
+                conn.execute(
+                    "INSERT INTO idempotency(fingerprint, state) VALUES(?, 'IN_FLIGHT') "
+                    "ON CONFLICT(fingerprint) DO UPDATE SET state = 'IN_FLIGHT'",
+                    (fingerprint,),
+                )
+                conn.execute("COMMIT")
+                return True
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
 
-    def complete(self, fingerprint: str, succeeded: bool) -> None:
-        final_state = "SUCCEEDED" if succeeded else "FAILED"
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                "INSERT INTO idempotency(fingerprint, state) VALUES(?, ?) "
-                "ON CONFLICT(fingerprint) DO UPDATE SET state = ?",
-                (fingerprint, final_state, final_state),
-            )
+    def complete(self, fingerprint: str, succeeded: bool, uncertain: bool = False) -> None:
+        final_state: IdempotencyState = (
+            "IN_DOUBT" if uncertain else ("SUCCEEDED" if succeeded else "FAILED")
+        )
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "INSERT INTO idempotency(fingerprint, state) VALUES(?, ?) "
+                    "ON CONFLICT(fingerprint) DO UPDATE SET state = ?",
+                    (fingerprint, final_state, final_state),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+    def reconcile(self, fingerprint: str, succeeded: bool) -> None:
+        """Explicitly reconcile an IN_DOUBT operation after external verification."""
+        self.complete(fingerprint, succeeded=succeeded, uncertain=False)
 
     def get_state(self, fingerprint: str) -> IdempotencyState:
-        with self._lock, self._connect() as conn:
-            row = conn.execute(
-                "SELECT state FROM idempotency WHERE fingerprint = ?", (fingerprint,)
-            ).fetchone()
-            return row[0] if row is not None else "UNSEEN"  # type: ignore[return-value]
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT state FROM idempotency WHERE fingerprint = ?", (fingerprint,)
+                ).fetchone()
+                return row[0] if row is not None else "UNSEEN"  # type: ignore[return-value]
+            finally:
+                conn.close()
 
 
 class SafetyController:
@@ -186,6 +231,10 @@ class SafetyController:
         payload = json.dumps({"tool": tool_name, "args": arguments}, sort_keys=True, default=str)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
+    def get_idempotency_key(self, tool_name: str, arguments: dict[str, Any]) -> str:
+        """Return deterministic idempotency key for downstream service propagation."""
+        return f"lg_{self._call_fingerprint(tool_name, arguments)}"
+
     def reserve_tool_execution(
         self,
         tool_name: str,
@@ -204,21 +253,26 @@ class SafetyController:
         arguments: dict[str, Any],
         risk_level: ToolRiskLevel,
         error: str | None,
+        uncertain: bool = False,
     ) -> None:
-        """Transition an in-flight non-low-risk tool call to SUCCEEDED or FAILED."""
+        """Transition an in-flight non-low-risk tool call to SUCCEEDED, IN_DOUBT, or FAILED."""
         if risk_level == "low":
             return
         fp = self._call_fingerprint(tool_name, arguments)
-        self.idempotency_store.complete(fp, succeeded=(error is None))
+        self.idempotency_store.complete(fp, succeeded=(error is None), uncertain=uncertain)
 
-    # Backwards-compatible aliases
     def can_execute_tool(self, tool_name: str, arguments: dict[str, Any], risk_level: ToolRiskLevel) -> bool:
         if risk_level == "low":
             return True
         fp = self._call_fingerprint(tool_name, arguments)
-        return self.idempotency_store.get_state(fp) not in ("IN_FLIGHT", "SUCCEEDED")
+        return self.idempotency_store.get_state(fp) not in ("IN_FLIGHT", "SUCCEEDED", "IN_DOUBT")
 
     def record_tool_outcome(
-        self, tool_name: str, arguments: dict[str, Any], risk_level: ToolRiskLevel, error: str | None
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        risk_level: ToolRiskLevel,
+        error: str | None,
+        uncertain: bool = False,
     ) -> None:
-        self.complete_tool_execution(tool_name, arguments, risk_level, error)
+        self.complete_tool_execution(tool_name, arguments, risk_level, error, uncertain=uncertain)

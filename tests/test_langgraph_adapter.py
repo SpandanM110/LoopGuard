@@ -363,3 +363,142 @@ def test_atomic_idempotency_blocks_concurrent_and_cross_run_duplicates(tmp_path:
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(lambda _: store.reserve("fp_charge_123"), range(16)))
     assert sum(1 for ok in results if ok) == 1
+
+
+def test_multi_instance_sqlite_begin_immediate_prevents_cross_instance_race(tmp_path: Any) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from loopguard.controller.recovery import SQLiteIdempotencyStore
+
+    db_file = tmp_path / "shared_multi.db"
+    stores = [SQLiteIdempotencyStore(db_file) for _ in range(8)]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda s: s.reserve("fp_multi_999"), stores))
+    assert sum(1 for ok in results if ok) == 1
+
+
+def test_uncertain_execution_marks_in_doubt_and_blocks_retry_until_reconciled(tmp_path: Any) -> None:
+    calls: list[int] = []
+
+    class _PaymentAgent:
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "charge_api", {"order_id": "ord_42"}
+
+        def apply_recovery(self, action: str, suggested_args: dict[str, Any] | None = None, suggested_tool: str | None = None) -> None:
+            pass
+
+    def flaky_executor(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        calls.append(1)
+        if len(calls) == 1:
+            raise TimeoutError("Network timeout after sending payment")
+        return {"observation": {"paid": True}, "progress_delta": 1.0, "task_completed": True}
+
+    db_file = tmp_path / "in_doubt.db"
+    runner = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"charge_api"},
+        tool_risk_levels={"charge_api": "medium"},
+        use_human_interrupt=False,
+        durable_db_path=str(db_file),
+    )
+
+    res1 = runner.run(
+        task_id="pay_1",
+        task="Charge order 42",
+        agent=_PaymentAgent(),
+        tool_executor=flaky_executor,
+        initial_tool="charge_api",
+        initial_args={"order_id": "ord_42"},
+        available_actions=["CONTINUE", "STOP"],
+        max_budget=4,
+    )
+    assert len(calls) == 1
+    assert "uncertain_execution_in_doubt" in (res1.trajectory.termination_reason or "")
+
+    # Automatic retry must be blocked while IN_DOUBT
+    res2 = runner.run(
+        task_id="pay_2",
+        task="Retry charge order 42",
+        agent=_PaymentAgent(),
+        tool_executor=flaky_executor,
+        initial_tool="charge_api",
+        initial_args={"order_id": "ord_42"},
+        available_actions=["CONTINUE", "STOP"],
+        max_budget=4,
+    )
+    assert len(calls) == 1
+    assert res2.trajectory.termination_reason == "blocked_duplicate_side_effect"
+
+    # After explicit operator reconciliation (confirmed external failure), retry succeeds
+    from loopguard.controller.recovery import SafetyController
+
+    fp = SafetyController._call_fingerprint("charge_api", {"order_id": "ord_42"})
+    runner.idempotency_store.reconcile(fp, succeeded=False)
+    res3 = runner.run(
+        task_id="pay_3",
+        task="Reconciled retry order 42",
+        agent=_PaymentAgent(),
+        tool_executor=flaky_executor,
+        initial_tool="charge_api",
+        initial_args={"order_id": "ord_42"},
+        available_actions=["CONTINUE", "STOP"],
+        max_budget=4,
+    )
+    assert len(calls) == 2
+    assert res3.trajectory.completed is True
+
+
+def test_durable_approval_resumes_across_runner_restart_and_recovers_from_resume_error(tmp_path: Any) -> None:
+    import pytest
+
+    executor_calls: list[dict[str, Any]] = []
+    should_fail = [True]
+
+    class _SensitiveAgent:
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "execute_sensitive_action", {"target_id": "acc_restart"}
+
+        def apply_recovery(self, action: str, suggested_args: dict[str, Any] | None = None, suggested_tool: str | None = None) -> None:
+            if action == "ASK_HUMAN" and should_fail[0]:
+                should_fail[0] = False
+                raise RuntimeError("Transient resume failure")
+
+    def executor(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        executor_calls.append(dict(args))
+        return {"observation": {"status": "executed"}, "progress_delta": 1.0, "task_completed": True, "risk_level": "destructive"}
+
+    db_file = str(tmp_path / "durable_hitl.db")
+    runner1 = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"execute_sensitive_action"},
+        use_human_interrupt=True,
+        durable_db_path=db_file,
+    )
+    paused = runner1.run(
+        task_id="durable_task_1",
+        task="Purge acc_restart",
+        agent=_SensitiveAgent(),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_restart"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    assert paused.approval_status == "PENDING_APPROVAL"
+    assert len(executor_calls) == 0
+
+    # Simulate process restart with a brand-new runner instance pointing to the same SQLite DB
+    runner2 = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"execute_sensitive_action"},
+        use_human_interrupt=True,
+        durable_db_path=db_file,
+    )
+    # First resume raises transient RuntimeError; session must NOT be stranded in RESUMING
+    with pytest.raises(RuntimeError):
+        runner2.resume("durable_task_1", approved=True, agent=_SensitiveAgent(), tool_executor=executor)
+
+    # Second resume succeeds cleanly
+    resumed = runner2.resume("durable_task_1", approved=True, agent=_SensitiveAgent(), tool_executor=executor)
+    assert resumed.approval_status == "APPROVED"
+    assert resumed.trajectory.completed is True
+    assert len(executor_calls) == 1
