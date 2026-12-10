@@ -4,5 +4,10 @@
   "dataset_file": "data\\processed\\adaption_sft_flat.jsonl",
   "model": "Qwen/Qwen3.5-2B",
   "autoscientist_run_id": "c35104f5-84b5-4bce-ac6d-3d5099f30613",
-  "autoscientist_status": "running"
+  "autoscientist_status": "succeeded",
+  "iterations_completed": 3.0,
+  "max_iterations": 3.0,
+  "best_win_rate": 0.564,
+  "download_available": true,
+  "completed_at": "2026-12-10T05:54:18.783000+00:00"
 }
