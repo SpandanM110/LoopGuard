@@ -2,7 +2,7 @@
 
 ## 420-Case Evaluation Across 12 Scenario Families (Unseen Seeds `100`–`134`)
 
-Evaluated across **35 unseen seeds × 12 scenario families = 420 tasks per configuration** inside the scenario-agnostic LangGraph `StateGraph` runtime with **bounded 2-step recovery-window attribution**, **95% Wilson score intervals**, and **cluster-aware 95% bootstrap CIs** (1,000 replicates resampling the 12 scenario-family clusters):
+Evaluated across **35 unseen seeds × 12 scenario families = 420 tasks per configuration** inside the scenario-agnostic LangGraph `StateGraph` runtime with **bounded 2-step recovery-window attribution**, **95% Wilson score intervals**, and **exploratory cluster-aware 95% bootstrap CIs** (1,000 replicates resampling the 12 scenario-family clusters; exploratory due to small cluster count $N=12$):
 
 | Configuration | Completed | TCR (%) | Wilson 95% CI | Cluster Bootstrap 95% CI | RSR (%) | Wasted Calls | WCR (%) | FIR (%) |
 |---|---:|---:|---|---|---:|---:|---:|---:|

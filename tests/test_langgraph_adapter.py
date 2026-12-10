@@ -56,6 +56,7 @@ def test_langgraph_protects_arbitrary_agent_without_scenario_knowledge() -> None
 
     runner = LoopGuardLangGraphRunner(
         policy=RuleBasedPolicy(),
+        approved_tools={"custom_fetch"},
         tool_risk_levels={"custom_fetch": "low"},
         use_human_interrupt=False,
     )
@@ -169,6 +170,7 @@ def test_blocked_unauthorized_and_duplicate_side_effect_never_invoke_executor() 
 
     dup_runner = LoopGuardLangGraphRunner(
         policy=None,
+        approved_tools={"charge_card"},
         tool_risk_levels={"charge_card": "medium"},
         use_human_interrupt=False,
     )
@@ -225,7 +227,12 @@ def test_recovery_suggested_arguments_and_tool_are_forwarded_to_agent() -> None:
         done = tool_name == "backup_tool" and args == {"mode": "fast"}
         return {"observation": {"tool": tool_name, "args": args}, "progress_delta": 1.0 if done else 0.0, "task_completed": done}
 
-    runner = LoopGuardLangGraphRunner(policy=_SuggestingPolicy(), use_human_interrupt=False)
+    runner = LoopGuardLangGraphRunner(
+        policy=_SuggestingPolicy(),
+        approved_tools={"primary_tool", "backup_tool"},
+        tool_risk_levels={"primary_tool": "low", "backup_tool": "low"},
+        use_human_interrupt=False,
+    )
     res = runner.run(
         task_id="prop_001",
         task="Test recovery propagation",
@@ -241,7 +248,7 @@ def test_recovery_suggested_arguments_and_tool_are_forwarded_to_agent() -> None:
     assert received[1] == ("SWITCH_TOOL", {"mode": "fast"}, "backup_tool")
 
 
-def test_unregistered_tool_defaults_to_high_risk_and_blocks_duplicate_execution() -> None:
+def test_unregistered_tool_is_denied_before_execution_in_strict_mode() -> None:
     calls: list[int] = []
 
     class _UnregisteredAgent:
@@ -255,11 +262,11 @@ def test_unregistered_tool_defaults_to_high_risk_and_blocks_duplicate_execution(
         calls.append(1)
         return {"observation": {"charged": True}, "progress_delta": 0.0, "task_completed": False}
 
-    # Note: charge_customer is NOT in tool_risk_levels!
-    runner = LoopGuardLangGraphRunner(policy=None, tool_risk_levels={}, use_human_interrupt=False)
-    res = runner.run(
-        task_id="unreg_001",
-        task="Charge customer once",
+    # Strict mode (default): unregistered tool must NEVER execute (0 calls)
+    strict_runner = LoopGuardLangGraphRunner(policy=None, tool_risk_levels={}, use_human_interrupt=False)
+    res = strict_runner.run(
+        task_id="unreg_strict_001",
+        task="Charge customer",
         agent=_UnregisteredAgent(),
         tool_executor=executor,
         initial_tool="charge_customer",
@@ -267,11 +274,15 @@ def test_unregistered_tool_defaults_to_high_risk_and_blocks_duplicate_execution(
         available_actions=["CONTINUE", "STOP"],
         max_budget=4,
     )
-    assert len(calls) == 1
-    assert res.trajectory.termination_reason == "blocked_duplicate_side_effect"
+    assert len(calls) == 0
+    assert "blocked_unauthorized_tool" in (res.trajectory.termination_reason or "")
 
 
-def test_resumable_human_approval_approve_and_reject_flows() -> None:
+def test_destructive_tool_never_executes_before_human_approval_and_prevents_duplicate_resume(tmp_path: Any) -> None:
+    import pytest
+
+    executor_calls: list[dict[str, Any]] = []
+
     class _SensitiveAgent:
         def __init__(self) -> None:
             self.confirmed = False
@@ -284,13 +295,7 @@ def test_resumable_human_approval_approve_and_reject_flows() -> None:
                 self.confirmed = True
 
     def sensitive_executor(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
-        if not args.get("confirmed"):
-            return {
-                "observation": {"status": "awaiting_human_approval"},
-                "progress_delta": 0.0,
-                "task_completed": False,
-                "risk_level": "destructive",
-            }
+        executor_calls.append(dict(args))
         return {
             "observation": {"status": "executed"},
             "progress_delta": 1.0,
@@ -298,9 +303,14 @@ def test_resumable_human_approval_approve_and_reject_flows() -> None:
             "risk_level": "destructive",
         }
 
-    runner = LoopGuardLangGraphRunner(policy=RuleBasedPolicy(), use_human_interrupt=True)
+    runner = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"execute_sensitive_action"},
+        use_human_interrupt=True,
+        durable_db_path=str(tmp_path / "idempotency.db"),
+    )
 
-    # 1. Approve flow
+    # 1. Approve flow: MUST NOT invoke executor before resume!
     paused = runner.run(
         task_id="hitl_approve",
         task="Purge account acc_1",
@@ -312,13 +322,19 @@ def test_resumable_human_approval_approve_and_reject_flows() -> None:
         max_budget=5,
     )
     assert paused.approval_status == "PENDING_APPROVAL"
-    assert paused.trajectory.completed is False
+    assert len(executor_calls) == 0
 
     resumed_ok = runner.resume("hitl_approve", approved=True)
     assert resumed_ok.approval_status == "APPROVED"
     assert resumed_ok.trajectory.completed is True
+    assert len(executor_calls) == 1
 
-    # 2. Reject flow
+    # Duplicate resume must fail
+    with pytest.raises(KeyError):
+        runner.resume("hitl_approve", approved=True)
+
+    # 2. Reject flow: MUST NEVER invoke executor!
+    executor_calls.clear()
     paused_rej = runner.run(
         task_id="hitl_reject",
         task="Purge account acc_1",
@@ -330,8 +346,20 @@ def test_resumable_human_approval_approve_and_reject_flows() -> None:
         max_budget=5,
     )
     assert paused_rej.approval_status == "PENDING_APPROVAL"
+    assert len(executor_calls) == 0
 
     resumed_rej = runner.resume("hitl_reject", approved=False)
     assert resumed_rej.approval_status == "REJECTED"
     assert resumed_rej.trajectory.completed is False
     assert resumed_rej.trajectory.termination_reason == "human_rejected"
+    assert len(executor_calls) == 0
+
+
+def test_atomic_idempotency_blocks_concurrent_and_cross_run_duplicates(tmp_path: Any) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from loopguard.controller.recovery import SQLiteIdempotencyStore
+
+    store = SQLiteIdempotencyStore(tmp_path / "concurrent.db")
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: store.reserve("fp_charge_123"), range(16)))
+    assert sum(1 for ok in results if ok) == 1

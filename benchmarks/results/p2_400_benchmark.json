@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-10T08:32:12.402729+00:00",
+  "generated_at": "2026-12-10T08:44:00.362129+00:00",
   "total_tasks": 420,
   "scenario_families": 12,
   "cases_per_family": 35,
@@ -15,10 +15,10 @@
     "command": "python -m loopguard.evaluation.ablation --cases-per-family 35 --start-seed 100"
   },
   "runtimes_sec": {
-    "unprotected": 26.7,
-    "rule_based": 20.06,
-    "rule_imitation": 72.71,
-    "outcome_supervised": 42.12
+    "unprotected": 24.51,
+    "rule_based": 18.69,
+    "rule_imitation": 63.1,
+    "outcome_supervised": 41.1
   },
   "confidence_intervals_95": {
     "unprotected": {

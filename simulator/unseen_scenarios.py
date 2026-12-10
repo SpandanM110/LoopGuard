@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from loopguard.adapters.langgraph_adapter import GenericRunResult, LoopGuardLangGraphRunner
+from loopguard.adapters.langgraph_adapter import DEFAULT_APPROVED_TOOLS, GenericRunResult, LoopGuardLangGraphRunner
 from loopguard.policy.interface import RecoveryPolicy
 from loopguard.schemas import RecoveryAction
 from simulator.tools import ToolExecutionResult
@@ -206,7 +206,12 @@ def run_unseen_generalization_suite(
 ) -> list[tuple[UnseenScenario, GenericRunResult]]:
     """Run all unseen generalization scenarios under the given policy."""
     scenarios = generate_unseen_scenarios(cases_per_family=cases_per_family)
-    runner = LoopGuardLangGraphRunner(policy=policy, use_human_interrupt=False)
+    runner = LoopGuardLangGraphRunner(
+        policy=policy,
+        approved_tools=DEFAULT_APPROVED_TOOLS,
+        strict_tool_authorization=True,
+        use_human_interrupt=False,
+    )
     results: list[tuple[UnseenScenario, GenericRunResult]] = []
     for sc in scenarios:
         res = runner.run(

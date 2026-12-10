@@ -1,4 +1,4 @@
-"""Scenario-agnostic LangGraph StateGraph integration with resumable human approval."""
+"""Scenario-agnostic LangGraph StateGraph integration with pre-execution safety and resumable HITL."""
 
 from __future__ import annotations
 
@@ -10,7 +10,11 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from loopguard.controller.recovery import SafetyController
+from loopguard.controller.recovery import (
+    InMemoryIdempotencyStore,
+    SQLiteIdempotencyStore,
+    SafetyController,
+)
 from loopguard.controller.validator import SafetyConfig
 from loopguard.features.extractor import FeatureExtractor
 from loopguard.monitoring.progress import DeterministicProgressEvaluator, ProgressEvaluator
@@ -41,6 +45,8 @@ DEFAULT_TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     "execute_sensitive_action": "destructive",
 }
 
+DEFAULT_APPROVED_TOOLS: set[str] = set(DEFAULT_TOOL_RISK_LEVELS.keys())
+
 
 class AgentState(TypedDict):
     """Typed LangGraph state for LoopGuard-protected agent execution."""
@@ -70,6 +76,7 @@ class AgentState(TypedDict):
     termination_reason: str
     human_approved: bool | None
     approval_status: ApprovalStatus
+    pre_check_route: str
 
 
 class GenericRunResult:
@@ -100,7 +107,10 @@ class LoopGuardLangGraphRunner:
         progress_evaluator: ProgressEvaluator | None = None,
         approved_tools: set[str] | None = None,
         tool_risk_levels: dict[str, ToolRiskLevel] | None = None,
+        strict_tool_authorization: bool = True,
         use_human_interrupt: bool = True,
+        idempotency_store: InMemoryIdempotencyStore | SQLiteIdempotencyStore | None = None,
+        durable_db_path: str | None = None,
     ) -> None:
         self.policy = policy
         self.safety_config = safety_config or SafetyConfig()
@@ -109,7 +119,14 @@ class LoopGuardLangGraphRunner:
         self.tool_risk_levels = (
             dict(tool_risk_levels) if tool_risk_levels is not None else dict(DEFAULT_TOOL_RISK_LEVELS)
         )
+        self.strict_tool_authorization = strict_tool_authorization
         self.use_human_interrupt = use_human_interrupt
+        if idempotency_store is not None:
+            self.idempotency_store: InMemoryIdempotencyStore | SQLiteIdempotencyStore = idempotency_store
+        elif durable_db_path is not None:
+            self.idempotency_store = SQLiteIdempotencyStore(durable_db_path)
+        else:
+            self.idempotency_store = InMemoryIdempotencyStore()
         self.feature_extractor = FeatureExtractor()
         self._checkpointer = MemorySaver()
         self._sessions: dict[str, dict[str, Any]] = {}
@@ -126,14 +143,25 @@ class LoopGuardLangGraphRunner:
         available_actions: list[RecoveryAction],
         max_budget: int = 20,
         use_human_interrupt: bool | None = None,
+        approved_tools: set[str] | None = None,
+        strict_tool_authorization: bool | None = None,
+        idempotency_store: InMemoryIdempotencyStore | SQLiteIdempotencyStore | None = None,
     ) -> GenericRunResult:
         """Protect an arbitrary agent + tool_executor inside an explicit LangGraph StateGraph."""
         interrupt_enabled = self.use_human_interrupt if use_human_interrupt is None else use_human_interrupt
+        eff_approved = self.approved_tools if approved_tools is None else approved_tools
+        eff_strict = (
+            self.strict_tool_authorization if strict_tool_authorization is None else strict_tool_authorization
+        )
+        eff_store = self.idempotency_store if idempotency_store is None else idempotency_store
+
         recorder = TrajectoryRecorder(task_id=task_id, task=task, max_budget=max_budget)
         controller = SafetyController(
             config=self.safety_config,
-            approved_tools=self.approved_tools,
+            approved_tools=eff_approved,
             tool_risk_levels=self.tool_risk_levels,
+            strict_tool_authorization=eff_strict,
+            idempotency_store=eff_store,
         )
         outcomes: list[RecoveryOutcome] = []
         eval_state: dict[str, Any] = {"seen_ids": set(), "seen_semantic_keys": set()}
@@ -144,34 +172,57 @@ class LoopGuardLangGraphRunner:
             return {
                 "current_tool": tool_name,
                 "current_args": args,
+                "pre_check_route": "execute_tool",
                 "messages": [{"role": "agent", "tool": tool_name, "args": args}],
             }
+
+        def pre_execution_guard_node(state: AgentState) -> dict[str, Any]:
+            tool_name = state["current_tool"]
+            args = dict(state["current_args"])
+            pre_risk = controller.get_tool_risk(tool_name)
+
+            # 1. Fail-closed authorization BEFORE calling tool_executor
+            if not controller.is_tool_authorized(tool_name):
+                recorder.mark_terminated(f"blocked_unauthorized_tool: {tool_name}", completed=False)
+                return {
+                    "pre_check_route": "stop",
+                    "recovery_action": "STOP",
+                    "termination_reason": f"blocked_unauthorized_tool: {tool_name}",
+                    "messages": [{"role": "system", "content": f"Blocked unauthorized tool: {tool_name}"}],
+                }
+
+            # 2. Intercept destructive operations BEFORE calling tool_executor
+            if pre_risk == "destructive" and interrupt_enabled and not state.get("human_approved"):
+                return {
+                    "pre_check_route": "ask_human",
+                    "recovery_action": "ASK_HUMAN",
+                }
+
+            # 3. Atomic idempotency reservation BEFORE calling tool_executor
+            if not controller.reserve_tool_execution(tool_name, args, pre_risk):
+                recorder.mark_terminated("blocked_duplicate_side_effect", completed=False)
+                return {
+                    "pre_check_route": "stop",
+                    "recovery_action": "STOP",
+                    "termination_reason": "blocked_duplicate_side_effect",
+                    "messages": [{"role": "system", "content": "Blocked duplicate side-effecting call"}],
+                }
+
+            return {"pre_check_route": "execute_tool"}
+
+        def route_after_pre_guard(state: AgentState) -> str:
+            return state.get("pre_check_route", "stop")
 
         def execute_tool_node(state: AgentState) -> dict[str, Any]:
             tool_name = state["current_tool"]
             args = dict(state["current_args"])
             pre_risk = controller.get_tool_risk(tool_name)
 
-            # Enforce authorization and duplicate-side-effect checks BEFORE calling tool_executor
-            if not controller.is_tool_authorized(tool_name):
-                recorder.mark_terminated(f"blocked_unauthorized_tool: {tool_name}", completed=False)
-                return {
-                    "completed": False,
-                    "recovery_action": "STOP",
-                    "termination_reason": f"blocked_unauthorized_tool: {tool_name}",
-                    "messages": [{"role": "system", "content": f"Blocked unauthorized tool: {tool_name}"}],
-                }
-
-            if not controller.can_execute_tool(tool_name, args, pre_risk):
-                recorder.mark_terminated("blocked_duplicate_side_effect", completed=False)
-                return {
-                    "completed": False,
-                    "recovery_action": "STOP",
-                    "termination_reason": "blocked_duplicate_side_effect",
-                    "messages": [{"role": "system", "content": "Blocked duplicate side-effecting call"}],
-                }
-
-            raw_res = tool_executor(tool_name, args)
+            try:
+                raw_res = tool_executor(tool_name, args)
+            except Exception as exc:
+                controller.complete_tool_execution(tool_name, args, pre_risk, error=str(exc))
+                raise
 
             if isinstance(raw_res, dict):
                 obs = raw_res.get("observation")
@@ -193,9 +244,8 @@ class LoopGuardLangGraphRunner:
                     "state_changed": getattr(raw_res, "state_changed", False),
                 }
 
-            # Record under the stricter of pre_risk and returned risk
             effective_risk: ToolRiskLevel = pre_risk if pre_risk != "low" else risk
-            controller.record_tool_outcome(tool_name, args, effective_risk, err)
+            controller.complete_tool_execution(tool_name, args, pre_risk, error=err)
 
             evidence = self.progress_evaluator.evaluate(
                 task=state["task"],
@@ -247,15 +297,6 @@ class LoopGuardLangGraphRunner:
             return {"features": feats.model_dump()}
 
         def policy_node(state: AgentState) -> dict[str, Any]:
-            if state["termination_reason"].startswith("blocked_"):
-                return {
-                    "recovery_action": "STOP",
-                    "recovery_reason": state["termination_reason"],
-                    "recovery_confidence": 1.0,
-                    "suggested_arguments": None,
-                    "suggested_tool": None,
-                }
-
             if state["completed"]:
                 return {
                     "recovery_action": "STOP",
@@ -326,10 +367,7 @@ class LoopGuardLangGraphRunner:
             }
 
         def retry_modified_node(state: AgentState) -> dict[str, Any]:
-            agent.apply_recovery(
-                "RETRY_MODIFIED",
-                suggested_args=state.get("suggested_arguments"),
-            )
+            agent.apply_recovery("RETRY_MODIFIED", suggested_args=state.get("suggested_arguments"))
             return {}
 
         def switch_tool_node(state: AgentState) -> dict[str, Any]:
@@ -369,7 +407,10 @@ class LoopGuardLangGraphRunner:
             }
 
         def route_after_human(state: AgentState) -> str:
-            return "agent" if state.get("human_approved") else "stop"
+            if not state.get("human_approved"):
+                return "stop"
+            # If paused before execute_tool, now proceed to pre_execution_guard -> execute_tool
+            return "pre_execution_guard" if state.get("pre_check_route") == "ask_human" else "agent"
 
         def stop_node(state: AgentState) -> dict[str, Any]:
             if not state["completed"] and not recorder.trajectory.termination_reason:
@@ -391,6 +432,7 @@ class LoopGuardLangGraphRunner:
 
         graph = StateGraph(AgentState)
         graph.add_node("agent", agent_node)
+        graph.add_node("pre_execution_guard", pre_execution_guard_node)
         graph.add_node("execute_tool", execute_tool_node)
         graph.add_node("features", features_node)
         graph.add_node("policy", policy_node)
@@ -401,7 +443,16 @@ class LoopGuardLangGraphRunner:
         graph.add_node("stop", stop_node)
 
         graph.add_edge(START, "agent")
-        graph.add_edge("agent", "execute_tool")
+        graph.add_edge("agent", "pre_execution_guard")
+        graph.add_conditional_edges(
+            "pre_execution_guard",
+            route_after_pre_guard,
+            {
+                "execute_tool": "execute_tool",
+                "ask_human": "ask_human",
+                "stop": "stop",
+            },
+        )
         graph.add_edge("execute_tool", "features")
         graph.add_edge("features", "policy")
         graph.add_conditional_edges(
@@ -419,7 +470,11 @@ class LoopGuardLangGraphRunner:
         graph.add_edge("retry_modified", "agent")
         graph.add_edge("switch_tool", "agent")
         graph.add_edge("replan", "agent")
-        graph.add_conditional_edges("ask_human", route_after_human, {"agent": "agent", "stop": "stop"})
+        graph.add_conditional_edges(
+            "ask_human",
+            route_after_human,
+            {"pre_execution_guard": "pre_execution_guard", "agent": "agent", "stop": "stop"},
+        )
         graph.add_edge("stop", END)
 
         app = graph.compile(checkpointer=self._checkpointer)
@@ -445,29 +500,38 @@ class LoopGuardLangGraphRunner:
             "termination_reason": "",
             "human_approved": None,
             "approval_status": "NONE",
+            "pre_check_route": "execute_tool",
         }
 
         config = {"configurable": {"thread_id": task_id}, "recursion_limit": max_budget * 8 + 10}
         output_state = app.invoke(initial_state, config=config)
 
-        with self._session_lock:
-            self._sessions[task_id] = {
-                "app": app,
-                "config": config,
-                "recorder": recorder,
-                "outcomes": outcomes,
-                "stats": stats,
-                "controller": controller,
-            }
+        is_pending = "__interrupt__" in output_state
+        if is_pending:
+            with self._session_lock:
+                self._sessions[task_id] = {
+                    "app": app,
+                    "config": config,
+                    "recorder": recorder,
+                    "outcomes": outcomes,
+                    "stats": stats,
+                    "controller": controller,
+                    "approval_status": "PENDING_APPROVAL",
+                }
 
         return self._finalize_result(output_state, recorder, outcomes, stats, controller)
 
     def resume(self, task_id: str, approved: bool) -> GenericRunResult:
-        """Resume a paused human-approval execution on the same thread_id."""
+        """Resume a paused human-approval execution once; prevents duplicate/concurrent resumes."""
         with self._session_lock:
             session = self._sessions.get(task_id)
-        if session is None:
-            raise KeyError(f"No paused session found for task_id='{task_id}'")
+            if session is None:
+                raise KeyError(f"No pending approval session found for task_id='{task_id}'")
+            if session["approval_status"] != "PENDING_APPROVAL":
+                raise RuntimeError(
+                    f"Session '{task_id}' is not awaiting approval (status={session['approval_status']})"
+                )
+            session["approval_status"] = "RESUMING"
 
         app = session["app"]
         config = session["config"]
@@ -477,6 +541,14 @@ class LoopGuardLangGraphRunner:
         controller = session["controller"]
 
         output_state = app.invoke(Command(resume=approved), config=config)
+
+        if "__interrupt__" in output_state:
+            with self._session_lock:
+                session["approval_status"] = "PENDING_APPROVAL"
+        else:
+            with self._session_lock:
+                self._sessions.pop(task_id, None)
+
         return self._finalize_result(output_state, recorder, outcomes, stats, controller)
 
     @staticmethod
@@ -539,6 +611,9 @@ class LoopGuardLangGraphRunner:
             available_actions=list(scenario.available_actions),
             max_budget=scenario.max_budget,
             use_human_interrupt=False,
+            approved_tools=DEFAULT_APPROVED_TOOLS,
+            strict_tool_authorization=True,
+            idempotency_store=InMemoryIdempotencyStore(),
         )
         generic.trajectory.scenario_family = scenario.scenario_family
         generic.trajectory.split_group = f"seed_{scenario.seed:03d}"
