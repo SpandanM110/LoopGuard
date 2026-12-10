@@ -163,7 +163,9 @@ class LoopGuardLangGraphRunner:
         eval_state: dict[str, Any],
         stats: dict[str, int],
         interrupt_enabled: bool,
+        lease_ref: list[str | None] | None = None,
     ) -> Any:
+        active_lease_ref = lease_ref if lease_ref is not None else [None]
         def agent_node(state: AgentState) -> dict[str, Any]:
             tool_name, args = agent.next_call(dict(state))
             return {
@@ -178,6 +180,17 @@ class LoopGuardLangGraphRunner:
             args = dict(state["current_args"])
             pre_risk = controller.get_tool_risk(tool_name)
             fp = SafetyController._call_fingerprint(tool_name, args)
+
+            # 0. Verify lease ownership at execution boundary when resuming a durable session
+            if active_lease_ref[0] is not None and isinstance(self._checkpointer, SQLiteCheckpointSaver):
+                if not self._checkpointer.verify_lease(task_id, active_lease_ref[0]):
+                    recorder.mark_terminated("blocked_stale_lease", completed=False)
+                    return {
+                        "pre_check_route": "stop",
+                        "recovery_action": "STOP",
+                        "termination_reason": "blocked_stale_lease",
+                        "messages": [{"role": "system", "content": "Blocked execution by expired lease"}],
+                    }
 
             # 1. Fail-closed authorization BEFORE calling tool_executor
             if not controller.is_tool_authorized(tool_name):
@@ -554,6 +567,7 @@ class LoopGuardLangGraphRunner:
         outcomes: list[RecoveryOutcome] = []
         eval_state: dict[str, Any] = {"seen_ids": set(), "seen_semantic_keys": set()}
         stats = {"wasted_calls": 0}
+        lease_ref: list[str | None] = [None]
 
         app = self._build_graph(
             task_id=task_id,
@@ -565,6 +579,7 @@ class LoopGuardLangGraphRunner:
             eval_state=eval_state,
             stats=stats,
             interrupt_enabled=interrupt_enabled,
+            lease_ref=lease_ref,
         )
 
         initial_state: AgentState = {
@@ -606,6 +621,7 @@ class LoopGuardLangGraphRunner:
                     "outcomes": outcomes,
                     "stats": stats,
                     "controller": controller,
+                    "lease_ref": lease_ref,
                     "approval_status": "PENDING_APPROVAL",
                 }
             if isinstance(self._checkpointer, SQLiteCheckpointSaver):
@@ -685,6 +701,7 @@ class LoopGuardLangGraphRunner:
                     "seen_semantic_keys": set(persisted.get("eval_seen_semantic_keys", [])),
                 }
                 stats = {"wasted_calls": persisted["wasted_calls"]}
+                lease_ref_reconstructed: list[str | None] = [lease_token]
                 app = self._build_graph(
                     task_id=task_id,
                     agent=agent,
@@ -695,6 +712,7 @@ class LoopGuardLangGraphRunner:
                     eval_state=eval_state,
                     stats=stats,
                     interrupt_enabled=persisted["interrupt_enabled"],
+                    lease_ref=lease_ref_reconstructed,
                 )
                 session = {
                     "app": app,
@@ -703,6 +721,7 @@ class LoopGuardLangGraphRunner:
                     "outcomes": outcomes,
                     "stats": stats,
                     "controller": controller,
+                    "lease_ref": lease_ref_reconstructed,
                     "approval_status": "RESUMING",
                 }
                 self._sessions[task_id] = session
@@ -712,6 +731,7 @@ class LoopGuardLangGraphRunner:
                         raise RuntimeError(
                             f"Session '{task_id}' is not awaiting approval (status={session['approval_status']})"
                         )
+                session["lease_ref"][0] = lease_token
                 session["approval_status"] = "RESUMING"
             else:
                 raise KeyError(f"No pending approval session found for task_id='{task_id}'")
@@ -727,10 +747,14 @@ class LoopGuardLangGraphRunner:
             output_state = app.invoke(Command(resume=approved), config=config)
         except Exception:
             with self._session_lock:
+                session["lease_ref"][0] = None
                 session["approval_status"] = "PENDING_APPROVAL"
             if isinstance(self._checkpointer, SQLiteCheckpointSaver):
                 self._checkpointer.release_session_claim(task_id, lease_token=lease_token)
             raise
+
+        with self._session_lock:
+            session["lease_ref"][0] = None
 
         if "__interrupt__" in output_state:
             with self._session_lock:

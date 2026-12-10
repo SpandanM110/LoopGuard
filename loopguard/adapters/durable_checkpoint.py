@@ -69,6 +69,14 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                 )
                 """
             )
+            existing_cols = {
+                row[1]
+                for row in conn.execute("PRAGMA table_info(lg_approval_sessions)").fetchall()
+            }
+            if "lease_token" not in existing_cols:
+                conn.execute("ALTER TABLE lg_approval_sessions ADD COLUMN lease_token TEXT")
+            if "lease_expires_at" not in existing_cols:
+                conn.execute("ALTER TABLE lg_approval_sessions ADD COLUMN lease_expires_at REAL")
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.db_path, isolation_level=None, timeout=15.0)
@@ -281,6 +289,13 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                existing = conn.execute(
+                    "SELECT status FROM lg_approval_sessions WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                if existing is not None and existing[0] == "RESUMING":
+                    conn.execute("ROLLBACK")
+                    raise RuntimeError(f"Cannot overwrite active RESUMING session '{task_id}'")
                 conn.execute(
                     "INSERT INTO lg_approval_sessions(task_id, status, lease_token, lease_expires_at, session_json) "
                     "VALUES(?, ?, NULL, NULL, ?) "
@@ -290,15 +305,24 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                 )
                 conn.execute("COMMIT")
             except Exception:
-                conn.execute("ROLLBACK")
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
                 raise
             finally:
                 conn.close()
+
+    @staticmethod
+    def _validate_lease_seconds(lease_seconds: float) -> None:
+        if lease_seconds <= 0 or lease_seconds > 3600:
+            raise ValueError("lease_seconds must be in (0, 3600]")
 
     def claim_session_for_resume(
         self, task_id: str, lease_seconds: float = 30.0
     ) -> tuple[dict[str, Any], str] | None:
         """Atomically claim PENDING_APPROVAL (or expired RESUMING) with a fencing lease_token."""
+        self._validate_lease_seconds(lease_seconds)
         now = time.time()
         lease_token = uuid.uuid4().hex
         expires_at = now + lease_seconds
@@ -330,6 +354,51 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                     return None
                 conn.execute("COMMIT")
                 return json.loads(sess_json), lease_token
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def verify_lease(self, task_id: str, lease_token: str) -> bool:
+        """Return True iff task_id is still RESUMING under lease_token and unexpired."""
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT status, lease_token, lease_expires_at FROM lg_approval_sessions WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                if row is None:
+                    return False
+                status, cur_tok, cur_exp = row
+                return (
+                    status == "RESUMING"
+                    and cur_tok == lease_token
+                    and cur_exp is not None
+                    and float(cur_exp) >= now
+                )
+            finally:
+                conn.close()
+
+    def renew_lease(self, task_id: str, lease_token: str, lease_seconds: float = 30.0) -> bool:
+        """Extend an active lease_token if it is still valid and owned by this worker."""
+        self._validate_lease_seconds(lease_seconds)
+        now = time.time()
+        new_exp = now + lease_seconds
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute(
+                    "UPDATE lg_approval_sessions SET lease_expires_at = ? "
+                    "WHERE task_id = ? AND status = 'RESUMING' AND lease_token = ? AND lease_expires_at >= ?",
+                    (new_exp, task_id, lease_token, now),
+                )
+                changed = cur.rowcount > 0
+                conn.execute("COMMIT")
+                return changed
             except Exception:
                 conn.execute("ROLLBACK")
                 raise

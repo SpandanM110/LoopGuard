@@ -1,10 +1,13 @@
 """Adversarial tests for distributed approval, restart trajectory restoration, idempotency, and pagination."""
 
 import multiprocessing
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from loopguard.adapters.durable_checkpoint import SQLiteCheckpointSaver
 from loopguard.adapters.langgraph_adapter import LoopGuardLangGraphRunner
@@ -325,7 +328,7 @@ def test_abandoned_resuming_lease_expires_and_fences_stale_worker(tmp_path: Path
     saver = SQLiteCheckpointSaver(str(tmp_path / "lease.db"))
     saver.save_session("lease_task_1", {"task_id": "lease_task_1"}, status="PENDING_APPROVAL")
 
-    claim1 = saver.claim_session_for_resume("lease_task_1", lease_seconds=0.05)
+    claim1 = saver.claim_session_for_resume("lease_task_1", lease_seconds=0.2)
     assert claim1 is not None
     _, token1 = claim1
 
@@ -333,7 +336,7 @@ def test_abandoned_resuming_lease_expires_and_fences_stale_worker(tmp_path: Path
     assert saver.claim_session_for_resume("lease_task_1", lease_seconds=30.0) is None
 
     # After lease expires, worker 2 reclaims safely with a new fencing token
-    time.sleep(0.1)
+    time.sleep(0.25)
     claim2 = saver.claim_session_for_resume("lease_task_1", lease_seconds=30.0)
     assert claim2 is not None
     _, token2 = claim2
@@ -368,3 +371,144 @@ def test_real_multiprocessing_cross_process_sqlite_locking(tmp_path: Path) -> No
 
     assert sum(1 for ok in idem_results if ok) == 1
     assert sum(1 for ok in claim_results if ok) == 1
+
+
+def test_sqlite_schema_migration_upgrades_legacy_approval_table(tmp_path: Path) -> None:
+    db_file = str(tmp_path / "legacy_schema.db")
+    conn = sqlite3.connect(db_file)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE lg_approval_sessions (
+                task_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                session_json TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO lg_approval_sessions (task_id, status, session_json) VALUES (?, ?, ?)",
+            ("legacy_task_1", "PENDING_APPROVAL", '{"task_id": "legacy_task_1", "task": "Legacy job"}'),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    saver = SQLiteCheckpointSaver(db_file)
+    claimed = saver.claim_session_for_resume("legacy_task_1", lease_seconds=10.0)
+    assert claimed is not None
+    payload, lease_token = claimed
+    assert payload["task_id"] == "legacy_task_1"
+    assert saver.verify_lease("legacy_task_1", lease_token)
+
+    with pytest.raises(RuntimeError, match="RESUMING"):
+        saver.save_session("legacy_task_1", {"task_id": "legacy_task_1"}, status="PENDING_APPROVAL")
+
+
+def test_lease_seconds_validation_and_renewal(tmp_path: Path) -> None:
+    db_file = str(tmp_path / "lease_val.db")
+    saver = SQLiteCheckpointSaver(db_file)
+    saver.save_session("lease_task", {"task_id": "lease_task"}, status="PENDING_APPROVAL")
+
+    with pytest.raises(ValueError):
+        saver.claim_session_for_resume("lease_task", lease_seconds=0.0)
+    with pytest.raises(ValueError):
+        saver.claim_session_for_resume("lease_task", lease_seconds=-5.0)
+    with pytest.raises(ValueError):
+        saver.claim_session_for_resume("lease_task", lease_seconds=9999.0)
+
+    claimed = saver.claim_session_for_resume("lease_task", lease_seconds=0.15)
+    assert claimed is not None
+    _, token = claimed
+    assert saver.renew_lease("lease_task", token, lease_seconds=5.0)
+    time.sleep(0.2)
+    assert saver.verify_lease("lease_task", token)
+    assert not saver.renew_lease("lease_task", "wrong_token", lease_seconds=5.0)
+
+
+def test_stale_worker_blocked_at_execution_boundary_after_lease_expiry(tmp_path: Path) -> None:
+    db_file = str(tmp_path / "stale_worker.db")
+    exec_calls: list[str] = []
+
+    class _SlowResumeAgent:
+        def __init__(self, delay_on_human: float = 0.0) -> None:
+            self.delay_on_human = delay_on_human
+
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "execute_sensitive_action", {"target_id": "acc_stale"}
+
+        def apply_recovery(
+            self,
+            action: str,
+            suggested_args: dict[str, Any] | None = None,
+            suggested_tool: str | None = None,
+        ) -> None:
+            if action == "ASK_HUMAN" and self.delay_on_human > 0:
+                time.sleep(self.delay_on_human)
+
+    def executor(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        exec_calls.append(tool_name)
+        return {
+            "observation": {"done": True},
+            "progress_delta": 1.0,
+            "task_completed": True,
+            "risk_level": "destructive",
+        }
+
+    runner_origin = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"execute_sensitive_action"},
+        use_human_interrupt=True,
+        durable_db_path=db_file,
+    )
+    paused = runner_origin.run(
+        task_id="stale_task_1",
+        task="Delete stale account",
+        agent=_SlowResumeAgent(),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_stale"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    assert paused.approval_status == "PENDING_APPROVAL"
+    assert len(exec_calls) == 0
+
+    from concurrent.futures import Future
+
+    worker_a = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"execute_sensitive_action"},
+        use_human_interrupt=True,
+        durable_db_path=db_file,
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_a: Future[Any] = pool.submit(
+            worker_a.resume,
+            "stale_task_1",
+            approved=True,
+            agent=_SlowResumeAgent(delay_on_human=0.25),
+            tool_executor=executor,
+            lease_seconds=0.05,
+        )
+        time.sleep(0.1)
+        worker_b = LoopGuardLangGraphRunner(
+            policy=RuleBasedPolicy(),
+            approved_tools={"execute_sensitive_action"},
+            use_human_interrupt=True,
+            durable_db_path=db_file,
+        )
+        res_b = worker_b.resume(
+            "stale_task_1",
+            approved=True,
+            agent=_SlowResumeAgent(delay_on_human=0.0),
+            tool_executor=executor,
+            lease_seconds=10.0,
+        )
+        res_a = fut_a.result()
+
+    assert res_a.trajectory.termination_reason == "blocked_stale_lease"
+    assert res_b.trajectory.completed is True
+    assert res_b.approval_status == "APPROVED"
+    assert len(exec_calls) == 1
