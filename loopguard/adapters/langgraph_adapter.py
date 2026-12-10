@@ -1034,8 +1034,16 @@ class LoopGuardLangGraphRunner:
         persisted: dict[str, Any] | None = None
         lease_token: str | None = None
         fencing_generation: int | None = None
+        override_exp_for_claim = (
+            (time.time() + float(approval_ttl_seconds)) if approval_ttl_seconds is not None else None
+        )
         if isinstance(self._checkpointer, SQLiteCheckpointSaver):
-            claimed = self._checkpointer.claim_session_for_resume(task_id, lease_seconds=lease_seconds)
+            claimed = self._checkpointer.claim_session_for_resume(
+                task_id,
+                lease_seconds=lease_seconds,
+                allocate_fencing=bool(approved),
+                approval_ttl_override_expires_at=override_exp_for_claim,
+            )
             if claimed is None:
                 existing = self._checkpointer.load_session(task_id)
                 if existing is None:

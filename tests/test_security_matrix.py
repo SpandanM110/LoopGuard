@@ -939,4 +939,177 @@ def test_multiprocess_concurrent_downstream_ledger_fencing(tmp_path: Path) -> No
     assert "Stale fencing_token=1 <= 2" in res_gen1["error"]
 
 
+def test_rejected_and_expired_approvals_do_not_advance_fencing_generation(tmp_path: Path) -> None:
+    """Rejected or expired approvals must never increment lg_resource_fences or invalidate an in-flight worker."""
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from examples.external_service_demo import DownstreamLedgerService
+    from loopguard.adapters.durable_checkpoint import SQLiteCheckpointSaver
+
+    runtime_db = str(tmp_path / "rej_no_fence_rt.db")
+    ledger = DownstreamLedgerService(tmp_path / "rej_no_fence_ledger.db")
+    saver = SQLiteCheckpointSaver(runtime_db)
+
+    task_a_in_flight = threading.Event()
+    release_task_a = threading.Event()
+
+    class _OpAgent:
+        def __init__(self, op_tag: str) -> None:
+            self.op_tag = op_tag
+
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "execute_sensitive_action", {"target_id": "acc_shared", "op": self.op_tag}
+
+        def apply_recovery(self, action: str, suggested_args: Any = None, suggested_tool: Any = None) -> None:
+            pass
+
+    def held_executor(
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+        fencing_token: int | None = None,
+    ) -> dict[str, Any]:
+        if args.get("op") == "a":
+            task_a_in_flight.set()
+            assert release_task_a.wait(timeout=5.0)
+        return ledger.execute(tool_name, args, idempotency_key=idempotency_key, fencing_token=fencing_token)
+
+    def _mk_runner(ttl: float = 300.0) -> LoopGuardLangGraphRunner:
+        return LoopGuardLangGraphRunner(
+            policy=RuleBasedPolicy(),
+            approved_tools={"execute_sensitive_action"},
+            tool_arg_schemas={"execute_sensitive_action": {"required": ["target_id", "op"], "allowed_keys": ["target_id", "op"]}},
+            authorized_operators={"alice_admin"},
+            operator_token_verifier=lambda actor, tok: actor == "alice_admin" and tok == "prod-tok",
+            production_mode=True,
+            use_human_interrupt=True,
+            approval_ttl_seconds=ttl,
+            durable_db_path=runtime_db,
+        )
+
+    runner = _mk_runner()
+    runner.run(
+        task_id="rej_a",
+        task="Valid op a",
+        agent=_OpAgent("a"),
+        tool_executor=held_executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_shared", "op": "a"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    runner.run(
+        task_id="rej_b",
+        task="Rejected op b",
+        agent=_OpAgent("b"),
+        tool_executor=held_executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_shared", "op": "b"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    runner_short = _mk_runner(ttl=0.05)
+    runner_short.run(
+        task_id="rej_c_exp",
+        task="Expired op c",
+        agent=_OpAgent("c"),
+        tool_executor=held_executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_shared", "op": "c"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    runner.run(
+        task_id="rej_d",
+        task="Valid op d",
+        agent=_OpAgent("d"),
+        tool_executor=held_executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_shared", "op": "d"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_a = pool.submit(
+            _mk_runner().resume,
+            "rej_a",
+            True,
+            _OpAgent("a"),
+            held_executor,
+            30.0,
+            "alice_admin",
+            "prod-tok",
+        )
+        assert task_a_in_flight.wait(timeout=5.0)
+        assert saver.get_highest_fencing_generation("acc_shared") == 1
+
+        # Reject Task B while Task A is in flight -> generation must remain 1
+        res_b = _mk_runner().resume(
+            "rej_b",
+            False,
+            _OpAgent("b"),
+            held_executor,
+            30.0,
+            "alice_admin",
+            "prod-tok",
+        )
+        assert res_b.approval_status == "REJECTED"
+        assert saver.get_highest_fencing_generation("acc_shared") == 1
+
+        # Attempt to approve expired Task C while Task A is in flight -> blocked & generation remains 1
+        time.sleep(0.1)
+        res_c = _mk_runner().resume(
+            "rej_c_exp",
+            True,
+            _OpAgent("c"),
+            held_executor,
+            30.0,
+            "alice_admin",
+            "prod-tok",
+        )
+        assert res_c.trajectory.termination_reason == "blocked_approval_expired"
+        assert saver.get_highest_fencing_generation("acc_shared") == 1
+
+        # Release Task A -> commits with generation 1
+        release_task_a.set()
+        res_a = fut_a.result()
+
+    assert res_a.trajectory.completed is True
+    assert res_a.trajectory.events[-1].observation["fencing_token"] == 1
+
+    # Next valid approval allocates generation 2 (not 4) and commits
+    res_d = _mk_runner().resume(
+        "rej_d",
+        True,
+        _OpAgent("d"),
+        held_executor,
+        30.0,
+        "alice_admin",
+        "prod-tok",
+    )
+    assert res_d.trajectory.completed is True
+    assert res_d.trajectory.events[-1].observation["fencing_token"] == 2
+    assert saver.get_highest_fencing_generation("acc_shared") == 2
+
+
+def test_conflicting_explicit_fencing_scope_rejected(tmp_path: Path) -> None:
+    import pytest
+    from loopguard.adapters.durable_checkpoint import SQLiteCheckpointSaver
+
+    saver = SQLiteCheckpointSaver(str(tmp_path / "conflict_scope.db"))
+    saver.save_session(
+        "scope_task_1",
+        {"task_id": "scope_task_1", "approved_target": "acc_real"},
+        status="PENDING_APPROVAL",
+    )
+    with pytest.raises(ValueError, match="conflicts with canonical target scope"):
+        saver.claim_session_for_resume("scope_task_1", fencing_scope="other_acc")
+    assert saver.get_highest_fencing_generation("acc_real") == 0
+
+
+
 

@@ -364,19 +364,51 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
     def _resolve_fencing_scope(
         task_id: str, payload: dict[str, Any], explicit_scope: str | None = None
     ) -> str:
-        """Resolve canonical ownership domain aligned with downstream resource fencing."""
-        if explicit_scope:
-            return explicit_scope
-        if payload.get("fencing_scope"):
-            return str(payload["fencing_scope"])
-        if payload.get("approved_target"):
-            return SQLiteCheckpointSaver.canonical_fencing_scope(str(payload["approved_target"]))
-        return "resource:global"
+        """Resolve and validate canonical ownership domain aligned with downstream resource fencing."""
+        has_target = bool(payload.get("approved_target") is not None and str(payload.get("approved_target")).strip() != "")
+        target_scope = (
+            SQLiteCheckpointSaver.canonical_fencing_scope(str(payload["approved_target"]))
+            if has_target
+            else "resource:global"
+        )
+        candidate = explicit_scope if explicit_scope is not None else payload.get("fencing_scope")
+        if candidate is not None:
+            cand_str = str(candidate).strip()
+            normalized = (
+                cand_str
+                if cand_str.startswith("resource:")
+                else SQLiteCheckpointSaver.canonical_fencing_scope(cand_str)
+            )
+            if has_target and normalized != target_scope:
+                raise ValueError(
+                    f"Explicit fencing_scope '{candidate}' conflicts with canonical target scope '{target_scope}'"
+                )
+            return normalized
+        return target_scope
+
+    def get_highest_fencing_generation(self, target_or_args: dict[str, Any] | str | None = None) -> int:
+        """Return the highest allocated fencing generation for the canonical resource scope."""
+        scope = self.canonical_fencing_scope(target_or_args)
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT highest_generation FROM lg_resource_fences WHERE fencing_scope = ?",
+                    (scope,),
+                ).fetchone()
+                return int(row[0]) if row is not None and row[0] is not None else 0
+            finally:
+                conn.close()
 
     def claim_session_for_resume(
-        self, task_id: str, lease_seconds: float = 30.0, fencing_scope: str | None = None
+        self,
+        task_id: str,
+        lease_seconds: float = 30.0,
+        fencing_scope: str | None = None,
+        allocate_fencing: bool = True,
+        approval_ttl_override_expires_at: float | None = None,
     ) -> tuple[dict[str, Any], str, int] | None:
-        """Atomically claim PENDING_APPROVAL (or expired RESUMING) and return (payload, lease_token, fencing_generation)."""
+        """Atomically claim PENDING_APPROVAL (or expired RESUMING) and allocate fencing ONLY for valid approvals."""
         self._validate_lease_seconds(lease_seconds)
         now = time.time()
         lease_token = uuid.uuid4().hex
@@ -386,14 +418,14 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
-                    "SELECT status, lease_expires_at, session_json "
+                    "SELECT status, lease_expires_at, fencing_generation, session_json "
                     "FROM lg_approval_sessions WHERE task_id = ?",
                     (task_id,),
                 ).fetchone()
                 if row is None:
                     conn.execute("ROLLBACK")
                     return None
-                status, cur_exp, sess_json = row
+                status, cur_exp, cur_gen, sess_json = row
                 can_claim = (status == "PENDING_APPROVAL") or (
                     status == "RESUMING" and cur_exp is not None and float(cur_exp) < now
                 )
@@ -401,18 +433,33 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                     conn.execute("ROLLBACK")
                     return None
                 sess_payload = json.loads(sess_json)
-                eff_scope = self._resolve_fencing_scope(task_id, sess_payload, fencing_scope)
-                conn.execute(
-                    "INSERT INTO lg_resource_fences(fencing_scope, highest_generation) VALUES(?, 1) "
-                    "ON CONFLICT(fencing_scope) DO UPDATE SET highest_generation = highest_generation + 1",
-                    (eff_scope,),
-                )
-                new_gen = int(
+                created_exp = sess_payload.get("approval_expires_at")
+                if created_exp is not None and approval_ttl_override_expires_at is not None:
+                    eff_exp: float | None = min(float(created_exp), float(approval_ttl_override_expires_at))
+                else:
+                    eff_exp = (
+                        float(created_exp)
+                        if created_exp is not None
+                        else (float(approval_ttl_override_expires_at) if approval_ttl_override_expires_at is not None else None)
+                    )
+                is_expired = eff_exp is not None and now > eff_exp
+
+                if allocate_fencing and not is_expired:
+                    eff_scope = self._resolve_fencing_scope(task_id, sess_payload, fencing_scope)
                     conn.execute(
-                        "SELECT highest_generation FROM lg_resource_fences WHERE fencing_scope = ?",
+                        "INSERT INTO lg_resource_fences(fencing_scope, highest_generation) VALUES(?, 1) "
+                        "ON CONFLICT(fencing_scope) DO UPDATE SET highest_generation = highest_generation + 1",
                         (eff_scope,),
-                    ).fetchone()[0]
-                )
+                    )
+                    new_gen = int(
+                        conn.execute(
+                            "SELECT highest_generation FROM lg_resource_fences WHERE fencing_scope = ?",
+                            (eff_scope,),
+                        ).fetchone()[0]
+                    )
+                else:
+                    new_gen = int(cur_gen or 0)
+
                 cur = conn.execute(
                     "UPDATE lg_approval_sessions SET status = 'RESUMING', lease_token = ?, "
                     "lease_expires_at = ?, fencing_generation = ? "
