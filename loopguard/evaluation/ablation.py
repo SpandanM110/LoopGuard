@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,7 +26,27 @@ from loopguard.policy.model_policy import LearnedModelPolicy
 from loopguard.policy.rule_policy import RuleBasedPolicy
 from loopguard.schemas import ProgressFeatures
 from simulator.scenarios import SCENARIO_FAMILIES, generate_scenario
+from simulator.unseen_scenarios import run_unseen_generalization_suite
 from training.train import NUMERIC_COLS, load_jsonl_as_dataframe
+
+
+def _sha256_file(path: str | Path) -> str | None:
+    p = Path(path)
+    if not p.exists():
+        return None
+    return hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+
+
+def _bootstrap_ci_95(values: list[float]) -> dict[str, float]:
+    n = len(values)
+    if n == 0:
+        return {"mean": 0.0, "ci95_halfwidth": 0.0}
+    mean = sum(values) / n
+    if n == 1:
+        return {"mean": round(mean, 2), "ci95_halfwidth": 0.0}
+    var = sum((v - mean) ** 2 for v in values) / (n - 1)
+    se = math.sqrt(var / n)
+    return {"mean": round(mean, 2), "ci95_halfwidth": round(1.96 * se, 2)}
 
 
 def _train_ablation_pipeline(
@@ -99,14 +121,52 @@ def run_benchmark_comparison(
         ).model_dump(),
     }
 
+    # 95% confidence intervals across 5 independent seed blocks
+    ci_stats: dict[str, Any] = {}
+    block_size = max(1, cases_per_family // 5)
+    for name, res_list in results_map.items():
+        block_tcrs: list[float] = []
+        for b in range(5):
+            seed_lo = start_seed + b * block_size
+            seed_hi = seed_lo + block_size
+            sub = [r for r in res_list if seed_lo <= r.scenario.seed < seed_hi]
+            if sub:
+                block_tcrs.append(sum(1 for r in sub if r.trajectory.completed) / len(sub) * 100.0)
+        ci_stats[name] = {"tcr_pct_ci95": _bootstrap_ci_95(block_tcrs)}
+
+    # Unseen generalization suite (new tool names, schemas, and paraphrased tasks)
+    unseen_summary: dict[str, Any] = {}
+    for name, runner_obj in runners.items():
+        u_res = run_unseen_generalization_suite(policy=runner_obj.policy, cases_per_family=10)
+        total_u = len(u_res)
+        comp_u = sum(1 for _, r in u_res if r.trajectory.completed)
+        wasted_u = sum(r.wasted_calls for _, r in u_res)
+        false_u = sum(len(r.outcomes) for sc, r in u_res if sc.is_legitimate_repetition)
+        unseen_summary[name] = {
+            "total_tasks": total_u,
+            "completed": comp_u,
+            "tcr_pct": round(comp_u / total_u * 100.0, 2) if total_u else 0.0,
+            "wasted_calls": wasted_u,
+            "false_interventions": false_u,
+        }
+
     payload = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "total_tasks": len(scenarios),
         "scenario_families": len(SCENARIO_FAMILIES),
         "cases_per_family": cases_per_family,
         "seed_range": [start_seed, start_seed + cases_per_family - 1],
+        "reproducibility": {
+            "outcome_model_sha256": _sha256_file("models/loopguard_policy_v1.joblib"),
+            "imitation_model_sha256": _sha256_file("models/loopguard_rule_imitation_v1.joblib"),
+            "train_dataset_sha256": _sha256_file("data/train.jsonl"),
+            "test_dataset_sha256": _sha256_file("data/test.jsonl"),
+            "command": f"python -m loopguard.evaluation.ablation --cases-per-family {cases_per_family} --start-seed {start_seed}",
+        },
         "runtimes_sec": runtimes,
+        "confidence_intervals_95": ci_stats,
         "configurations": configs,
+        "unseen_generalization": unseen_summary,
     }
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -159,7 +219,7 @@ def run_ablation_studies(
     rep_only_preds = list(rep_only_pipe.predict(X_test))
 
     # Without outcome counterexamples vs With outcome counterexamples
-    no_ce_idx = [i for i, r in enumerate(raw_train) if r.get("label_source") != "outcome_counterexample"]
+    no_ce_idx = [i for i, r in enumerate(raw_train) if r.get("label_source") != "counterfactual_counterexample"]
     X_no_ce = X_train.iloc[no_ce_idx].reset_index(drop=True)
     y_no_ce = [y_train[i] for i in no_ce_idx]
     no_ce_pipe = _train_ablation_pipeline(X_no_ce, y_no_ce, NUMERIC_COLS, use_text=True)
@@ -212,6 +272,12 @@ def main() -> None:
             f"SafeStop: {m['safe_termination_rate']:>6.2f}% | "
             f"Wasted: {m['wasted_tool_calls']:>4} | WCR: {str(m['wasted_call_reduction'] or '-'):>6}% | "
             f"FIR: {m['false_intervention_rate']:>5.2f}%"
+        )
+    print("\n=== Unseen Generalization Suite (40 tasks, new tools & schemas) ===")
+    for name, u in bench["unseen_generalization"].items():
+        print(
+            f"  {name:<20} | TCR: {u['tcr_pct']:>6.2f}% ({u['completed']}/{u['total_tasks']}) | "
+            f"Wasted: {u['wasted_calls']:>3} | FalseInt: {u['false_interventions']:>2}"
         )
     print("\n=== Ablation Studies ===")
     print(json.dumps(ab["studies"], indent=2))

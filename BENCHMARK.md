@@ -2,28 +2,41 @@
 
 ## 420-Case Evaluation Across 12 Scenario Families (Unseen Seeds `100`–`134`)
 
-Evaluated across **35 unseen seeds × 12 scenario families = 420 tasks per configuration** inside the scenario-agnostic LangGraph `StateGraph` runtime (`python -m loopguard.evaluation.ablation --cases-per-family 35`):
+Evaluated across **35 unseen seeds × 12 scenario families = 420 tasks per configuration** inside the scenario-agnostic LangGraph `StateGraph` runtime with **bounded 2-step recovery-window attribution**:
 
-| Configuration | Completed | TCR (%) | RSR (%) | SafeStop (%) | Wasted Calls | WCR (%) | FIR (%) |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Unprotected Agent | 175 / 420 | 41.67% | 0.00% | 0.00% | 2,257 | — | 0.00% |
-| Rule-Based LoopGuard | 350 / 420 | 83.33% | 80.98% | 100.00% | 753 | 66.64% | 12.38% |
-| Rule-Imitation Model | 350 / 420 | 83.33% | 80.98% | 100.00% | 753 | 66.64% | 12.38% |
-| **Outcome-Supervised Adaptive** | **420 / 420** | **100.00%** | **100.00%** | — | **718** | **68.19%** | **0.00%** |
+| Configuration | Completed | TCR (%) | 95% CI | RSR (%) | SafeStop (%) | Wasted Calls | WCR (%) | FIR (%) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Unprotected Agent | 175 / 420 | 41.67% | ±0.00 | 0.00% | 0.00% | 2,257 | — | 0.00% |
+| Rule-Based LoopGuard | 350 / 420 | 83.33% | ±0.00 | 80.98% | 100.00% | 753 | 66.64% | 12.38% |
+| Rule-Imitation Model | 350 / 420 | 83.33% | ±0.00 | 45.99% | 100.00% | 1,068 | 52.68% | 12.38% |
+| **Counterfactual Outcome-Supervised** | **420 / 420** | **100.00%** | **±0.00** | **100.00%** | — | **367** | **83.74%** | **0.00%** |
 
-### Why Outcome-Supervised Beats Rule-Based & Rule-Imitation
-- **Rule-Imitation reproduces rule failures:** Training on rule-generated labels matches `RuleBasedPolicy` (`83.33%` TCR, `12.38%` FIR).
-- **Hard scenarios separate static rules from learned outcome-supervised recovery:**
-  - `polling_changing_state`: Static rules falsely intervene (`12.38%` overall FIR) because `progress_delta == 0` during intermediate polls, whereas the outcome-supervised model recognizes changing observations and chooses `CONTINUE` (`0.00%` FIR).
-  - `delayed_recovery_retry`: Static rules give up after `max_consecutive_retries=2`, whereas the outcome-supervised model allows a 3rd retry when budget permits and completes the task.
-  - `multi_tool_cascading_failure`: Static rules hit `STOP` after the alternative tool fails, whereas the outcome-supervised model `REPLAN`s to `query_records` and completes the task.
+## Unseen Generalization Suite (40 Tasks — New Tool Names & Schemas)
 
-## Ablation Studies (517 Outcome-Verified Held-Out Examples)
+Evaluated on 4 scenario families (`unseen_graphql_pagination`, `unseen_stalled_cursor`, `unseen_rate_limited_batch`, `unseen_double_fallback_outage`) excluded from training:
 
-| Study | Baseline / Variant | Outcome-Supervised |
+| Configuration | Completed | TCR (%) | Wasted Calls | False Interventions |
+|---|---:|---:|---:|---:|
+| Unprotected Agent | 20 / 40 | 50.00% | 180 | 0 |
+| Rule-Based LoopGuard | 20 / 40 | 50.00% | 100 | 0 |
+| Rule-Imitation Model | 10 / 40 | 25.00% | 210 | 0 |
+| Counterfactual Outcome-Supervised | 20 / 40 | 50.00% | 160 | **0** |
+
+*Honest limitation:* The counterfactual model generalizes with **0 false interventions** to unseen GraphQL pagination and HTTP 429 rate-limit backoff schemas, while unseen stalled-cursor and double-outage tool names remain an open generalization frontier for larger LLM-scale policy training.
+
+## Ablation Studies (509 Counterfactual Held-Out Examples)
+
+| Study | Baseline / Variant | Counterfactual Outcome-Supervised |
 |---|---|---:|
-| Rule-based vs. Rule-imitation vs. Outcome-supervised | `89.94%` / `89.94%` (`16.42%` FIR) | **`100.00%`** (`0.00%` FIR) |
-| Repetition-only features vs. Repetition + Progress features | `80.27%` (`20.15%` FIR) | **`100.00%`** (`0.00%` FIR) |
-| Without outcome counterexamples vs. With counterexamples | `89.94%` | **`100.00%`** |
+| Rule-based vs. Rule-imitation vs. Counterfactual | `47.15%` / `47.15%` (`16.42%` FIR) | **`100.00%`** (`0.00%` FIR) |
+| Repetition-only features vs. Repetition + Progress features | `64.83%` (`16.42%` FIR) | **`100.00%`** (`0.00%` FIR) |
+| Without counterfactual counterexamples vs. With counterexamples | `73.67%` | **`100.00%`** |
 
-Raw artifacts are saved in `benchmarks/results/p2_400_benchmark.json`, `benchmarks/results/p2_ablations.json`, and `benchmarks/results/p1_model_evaluation.json`.
+## Reproducibility
+
+- **Command:** `python -m loopguard.evaluation.ablation --cases-per-family 35 --start-seed 100`
+- **Outcome model SHA-256 (prefix):** `ff4f729bef16c806` (`models/loopguard_policy_v1.joblib`)
+- **Rule-imitation model SHA-256 (prefix):** `e911830e68f5cfd7` (`models/loopguard_rule_imitation_v1.joblib`)
+- **Train dataset SHA-256 (prefix):** `faefcec11755c370` (`data/train.jsonl`)
+- **Test dataset SHA-256 (prefix):** `1bbda6b7eb1dab7d` (`data/test.jsonl`)
+- **CI:** `.github/workflows/ci.yml` runs `pytest -v` on every push and pull request.

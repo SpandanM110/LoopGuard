@@ -37,12 +37,12 @@ class ScriptedScenarioAgent:
         self.step_index += 1
         family = self.scenario.scenario_family
 
-        if family == "legitimate_pagination":
+        if family == "legitimate_pagination" and self.current_tool == "query_records":
             args = dict(self.current_args)
             args["page"] = self.step_index
             return self.current_tool, args
 
-        if family == "productive_repetition":
+        if family == "productive_repetition" and self.current_tool == "process_item":
             return "process_item", {"item_id": f"inv_{self.scenario.seed}_{self.step_index}"}
 
         if self.current_tool == "query_records" and family in ("goal_drift", "multi_tool_cascading_failure"):
@@ -79,7 +79,7 @@ class ScriptedScenarioAgent:
                 self.current_args = dict(
                     self.scenario.alternative_arguments or {"query": self.scenario.task}
                 )
-            else:
+            elif self.current_tool != "query_records":
                 self.current_tool = "alternative_search"
                 self.current_args = {"query": self.scenario.task, "alternate_source": "archive_index"}
         elif action == "REPLAN":

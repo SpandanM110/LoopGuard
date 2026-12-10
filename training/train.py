@@ -99,8 +99,8 @@ def train_model(
     joblib.dump(pipeline, out_path)
 
     metadata = {
-        "model_version": "1.0.0",
-        "model_type": "HistGradientBoostingClassifier + TF-IDF",
+        "model_version": "1.2.0",
+        "model_type": "HistGradientBoostingClassifier + TF-IDF (Counterfactual Outcome-Supervised)",
         "trained_at": datetime.now(timezone.utc).isoformat(),
         "training_duration_sec": duration,
         "train_examples": len(y_train),

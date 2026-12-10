@@ -24,7 +24,7 @@ def build_feature_row(task: str, features: ProgressFeatures) -> dict[str, Any]:
     Intentionally excludes scenario_family and split_group to prevent leakage.
     """
     return {
-        "text": f"{task} | tool={features.last_tool_name} | error={features.last_error or 'none'} | risk={features.last_risk_level}",
+        "text": f"{task} | error={features.last_error or 'none'} | risk={features.last_risk_level}",
         "repeated_action_count": features.repeated_action_count,
         "identical_argument_ratio": features.identical_argument_ratio,
         "identical_observation_ratio": features.identical_observation_ratio,

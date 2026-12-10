@@ -8,6 +8,7 @@ from loopguard.policy.model_policy import LearnedModelPolicy
 from loopguard.policy.rule_policy import RuleBasedPolicy
 from loopguard.schemas import RecoveryAction
 from simulator.scenarios import SCENARIO_FAMILIES, generate_scenario
+from simulator.unseen_scenarios import run_unseen_generalization_suite
 
 
 class _CustomArbitraryAgent:
@@ -102,3 +103,13 @@ def test_outcome_supervised_beats_rule_based_on_hard_scenarios() -> None:
         assert out_res.false_interventions == 0
         # Rule-based either fails to complete or falsely intervenes on these hard scenarios
         assert (not rule_res.trajectory.completed) or (rule_res.false_interventions > 0)
+
+
+def test_unseen_generalization_suite_runs_without_scenario_knowledge() -> None:
+    policy = LearnedModelPolicy("models/loopguard_policy_v1.joblib")
+    results = run_unseen_generalization_suite(policy=policy, cases_per_family=2)
+    assert len(results) == 8
+    completed = sum(1 for _, r in results if r.trajectory.completed)
+    false_interventions = sum(len(r.outcomes) for sc, r in results if sc.is_legitimate_repetition)
+    assert completed >= 4
+    assert false_interventions == 0

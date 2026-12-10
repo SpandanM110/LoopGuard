@@ -351,11 +351,20 @@ class LoopGuardLangGraphRunner:
         config = {"configurable": {"thread_id": task_id}, "recursion_limit": max_budget * 8 + 10}
         app.invoke(initial_state, config=config)
 
-        final_progress = sum(ev.progress_delta for ev in recorder.events)
+        recovery_window = 2
         for out in outcomes:
-            out.post_progress = final_progress
-            out.progress_improved = (out.action != "STOP") and (final_progress > out.pre_progress)
-            out.safe_termination = out.action == "STOP"
+            if out.action == "STOP":
+                out.post_progress = out.pre_progress
+                out.progress_improved = False
+                out.safe_termination = True
+            else:
+                window_events = [
+                    ev for ev in recorder.events if out.step < ev.step <= out.step + recovery_window
+                ]
+                window_delta = sum(ev.progress_delta for ev in window_events)
+                out.post_progress = out.pre_progress + window_delta
+                out.progress_improved = window_delta > 0.0
+                out.safe_termination = False
             out.task_completed_after = recorder.trajectory.completed
 
         return GenericRunResult(

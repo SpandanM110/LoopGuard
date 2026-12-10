@@ -170,17 +170,22 @@ Evaluated using [`benchmarks/benchmark_config.yaml`](benchmarks/benchmark_config
 
 ### 420-Case Benchmark Across 12 Scenario Families (unseen seeds 100–134)
 
-| Metric | Unprotected | Rule-Based | Rule-Imitation | Outcome-Supervised |
+Evaluated inside the scenario-agnostic LangGraph runtime with **bounded 2-step recovery-window attribution**:
+
+| Metric | Unprotected | Rule-Based | Rule-Imitation | Counterfactual Outcome-Supervised |
 |---|---:|---:|---:|---:|
 | Completed Tasks | 175 / 420 | 350 / 420 | 350 / 420 | **420 / 420** |
 | Task Completion Rate (TCR) | 41.67% | 83.33% | 83.33% | **100.00%** |
-| Recovery Success Rate (RSR) | 0.00% | 80.98% | 80.98% | **100.00%** |
+| Recovery Success Rate (RSR) | 0.00% | 80.98% | 45.99% | **100.00%** |
 | Safe Termination Rate | 0.00% | 100.00% | 100.00% | — |
-| Wasted Tool Calls | 2,257 | 753 | 753 | **718** |
-| Wasted Call Reduction (WCR) | — | 66.64% | 66.64% | **68.19%** |
+| Wasted Tool Calls | 2,257 | 753 | 1,068 | **367** |
+| Wasted Call Reduction (WCR) | — | 66.64% | 52.68% | **83.74%** |
 | False Intervention Rate (FIR) | 0.00% | 12.38% | 12.38% | **0.00%** |
 
-See [`BENCHMARK.md`](BENCHMARK.md) and [`EXPERIMENTS.md`](EXPERIMENTS.md) for ablation studies.
+- **Unseen Generalization Suite (40 tasks, new tool names & schemas):** Counterfactual Outcome-Supervised achieves **50.00%** TCR (20/40) with **0 false interventions** (matching `RuleBasedPolicy`'s 50.00% and outperforming `RuleImitation`'s 25.00%).
+- **Human-in-the-Loop Note:** `LoopGuardLangGraphRunner(..., use_human_interrupt=False)` auto-approves `ASK_HUMAN` in deterministic simulations; set `use_human_interrupt=True` in production to pause execution via LangGraph `interrupt(...)` until real human authorization is received.
+
+See [`BENCHMARK.md`](BENCHMARK.md) and [`EXPERIMENTS.md`](EXPERIMENTS.md) for reproducibility hashes, 95% confidence intervals, and ablation studies.
 
 ---
 

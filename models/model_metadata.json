@@ -1,17 +1,16 @@
 {
-  "model_version": "1.0.0",
-  "model_type": "HistGradientBoostingClassifier + TF-IDF",
-  "trained_at": "2026-12-10T07:16:33.816146+00:00",
-  "training_duration_sec": 4.342,
-  "train_examples": 1722,
-  "validation_examples": 348,
+  "model_version": "1.2.0",
+  "model_type": "HistGradientBoostingClassifier + TF-IDF (Counterfactual Outcome-Supervised)",
+  "trained_at": "2026-12-10T07:37:35.701278+00:00",
+  "training_duration_sec": 3.745,
+  "train_examples": 1698,
+  "validation_examples": 342,
   "validation_accuracy": 1.0,
   "classes": [
     "ASK_HUMAN",
     "CONTINUE",
     "REPLAN",
     "RETRY_MODIFIED",
-    "STOP",
     "SWITCH_TOOL"
   ],
   "artifact_path": "models\\loopguard_policy_v1.joblib"
