@@ -1220,6 +1220,127 @@ def test_approval_binding_mismatch_does_not_allocate_fencing_generation(tmp_path
     assert saver.get_highest_fencing_generation("acc_TAMPERED") == 0
 
 
+def test_fail_closed_when_approval_metadata_missing_empty_or_persisted_mismatch(tmp_path: Path) -> None:
+    """Missing/empty fingerprint, missing tool/task binding, or persisted payload mismatch must fail closed with 0 calls/gens."""
+    from examples.external_service_demo import DownstreamLedgerService
+    from loopguard.adapters.durable_checkpoint import SQLiteCheckpointSaver
+
+    runtime_db = str(tmp_path / "fail_closed_meta_rt.db")
+    ledger = DownstreamLedgerService(tmp_path / "fail_closed_meta_ledger.db")
+    saver = SQLiteCheckpointSaver(runtime_db)
+    exec_calls: list[dict[str, Any]] = []
+
+    class _Agent:
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "execute_sensitive_action", {"target_id": "acc_fc"}
+
+        def apply_recovery(self, action: str, suggested_args: Any = None, suggested_tool: Any = None) -> None:
+            pass
+
+    def executor(
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+        fencing_token: int | None = None,
+    ) -> dict[str, Any]:
+        exec_calls.append(dict(args))
+        return ledger.execute(tool_name, args, idempotency_key=idempotency_key, fencing_token=fencing_token)
+
+    def _mk_runner() -> LoopGuardLangGraphRunner:
+        return LoopGuardLangGraphRunner(
+            policy=RuleBasedPolicy(),
+            approved_tools={"execute_sensitive_action"},
+            tool_arg_schemas={"execute_sensitive_action": {"required": ["target_id"], "allowed_keys": ["target_id"]}},
+            authorized_operators={"alice_admin"},
+            operator_token_verifier=lambda actor, tok: actor == "alice_admin" and tok == "prod-tok",
+            production_mode=True,
+            use_human_interrupt=True,
+            durable_db_path=runtime_db,
+        )
+
+    runner = _mk_runner()
+
+    # Case 1: human_approved=True with missing (None) fingerprint
+    runner.run(
+        task_id="fc_none_fp",
+        task="Purge acc_fc",
+        agent=_Agent(),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_fc"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    sess = runner._sessions["fc_none_fp"]
+    sess["app"].update_state(sess["config"], {"approved_call_fingerprint": None})
+    res_none = runner.resume("fc_none_fp", True, actor="alice_admin", operator_token="prod-tok")
+    assert res_none.trajectory.termination_reason == "blocked_approval_mismatch"
+
+    # Case 2: human_approved=True with empty ("") fingerprint
+    runner.run(
+        task_id="fc_empty_fp",
+        task="Purge acc_fc",
+        agent=_Agent(),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_fc"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    sess2 = runner._sessions["fc_empty_fp"]
+    sess2["app"].update_state(sess2["config"], {"approved_call_fingerprint": ""})
+    res_empty = runner.resume("fc_empty_fp", True, actor="alice_admin", operator_token="prod-tok")
+    assert res_empty.trajectory.termination_reason == "blocked_approval_mismatch"
+
+    # Case 3: Missing approved_tool / mismatched task_id metadata
+    runner.run(
+        task_id="fc_missing_tool",
+        task="Purge acc_fc",
+        agent=_Agent(),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_fc"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    sess3 = runner._sessions["fc_missing_tool"]
+    sess3["app"].update_state(sess3["config"], {"approved_tool": None, "task_id": "wrong_task"})
+    res_tool = runner.resume("fc_missing_tool", True, actor="alice_admin", operator_token="prod-tok")
+    assert res_tool.trajectory.termination_reason == "blocked_approval_mismatch"
+
+    # Case 4: Tampered persisted SQLite approval payload (simulated DB mismatch across restart)
+    runner.run(
+        task_id="fc_persisted_mismatch",
+        task="Purge acc_fc",
+        agent=_Agent(),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_fc"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    bad_payload = saver.load_session("fc_persisted_mismatch")
+    assert bad_payload is not None
+    bad_payload["approved_call_fingerprint"] = "deadbeef"
+    saver.save_session("fc_persisted_mismatch", bad_payload, status="PENDING_APPROVAL")
+
+    restarted_runner = _mk_runner()
+    res_persisted = restarted_runner.resume(
+        "fc_persisted_mismatch",
+        True,
+        agent=_Agent(),
+        tool_executor=executor,
+        actor="alice_admin",
+        operator_token="prod-tok",
+    )
+    assert res_persisted.trajectory.termination_reason == "blocked_approval_mismatch"
+
+    assert len(exec_calls) == 0
+    assert saver.get_highest_fencing_generation("acc_fc") == 0
+
+
+
 
 
 

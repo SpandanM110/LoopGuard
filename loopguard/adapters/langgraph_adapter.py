@@ -261,10 +261,14 @@ class LoopGuardLangGraphRunner:
         interrupt_enabled: bool,
         lease_ref: list[Any] | None = None,
         approval_ttl_ref: list[float | None] | None = None,
+        persisted_approval_ref: list[dict[str, Any] | None] | None = None,
     ) -> Any:
         active_lease_ref: list[Any] = lease_ref if lease_ref is not None else [None, 30.0, None]
         active_ttl_ref: list[float | None] = (
             approval_ttl_ref if approval_ttl_ref is not None else [self.approval_ttl_seconds]
+        )
+        active_persisted_ref: list[dict[str, Any] | None] = (
+            persisted_approval_ref if persisted_approval_ref is not None else [None]
         )
 
         def _verify_and_renew_lease() -> bool:
@@ -351,8 +355,27 @@ class LoopGuardLangGraphRunner:
             fp = SafetyController._call_fingerprint(tool_name, args)
             target = _extract_target(args)
 
-            # 2. Verify approval binding (task, tool, normalized args, target, actor, expiry)
-            if state.get("human_approved") and state.get("approved_call_fingerprint") is not None:
+            # 2. Fail-closed approval binding (require fingerprint, tool, task, target, expiry + persisted payload)
+            if state.get("human_approved"):
+                if interrupt_enabled:
+                    state_fp = state.get("approved_call_fingerprint")
+                    state_tool = state.get("approved_tool")
+                    if not isinstance(state_fp, str) or not state_fp.strip():
+                        recorder.mark_terminated("blocked_approval_mismatch", completed=False)
+                        return {
+                            "pre_check_route": "stop",
+                            "recovery_action": "STOP",
+                            "termination_reason": "blocked_approval_mismatch",
+                            "messages": [{"role": "system", "content": "Missing or empty approval call fingerprint"}],
+                        }
+                    if not isinstance(state_tool, str) or not state_tool.strip():
+                        recorder.mark_terminated("blocked_approval_mismatch", completed=False)
+                        return {
+                            "pre_check_route": "stop",
+                            "recovery_action": "STOP",
+                            "termination_reason": "blocked_approval_mismatch",
+                            "messages": [{"role": "system", "content": "Missing or empty approved tool metadata"}],
+                        }
                 exp = state.get("approval_expires_at")
                 if exp is not None and time.time() > float(exp):
                     recorder.mark_terminated("blocked_approval_expired", completed=False)
@@ -365,7 +388,7 @@ class LoopGuardLangGraphRunner:
                 if (
                     state.get("task_id") != task_id
                     or (state.get("approved_tool") is not None and tool_name != state.get("approved_tool"))
-                    or fp != state.get("approved_call_fingerprint")
+                    or (state.get("approved_call_fingerprint") is not None and fp != state.get("approved_call_fingerprint"))
                     or (state.get("approved_target") is not None and target != state.get("approved_target"))
                 ):
                     recorder.mark_terminated("blocked_approval_mismatch", completed=False)
@@ -375,6 +398,45 @@ class LoopGuardLangGraphRunner:
                         "termination_reason": "blocked_approval_mismatch",
                         "messages": [{"role": "system", "content": "Approved action/target/arguments mismatch"}],
                     }
+                if interrupt_enabled and isinstance(self._checkpointer, SQLiteCheckpointSaver):
+                    p_meta = active_persisted_ref[0]
+                    if p_meta is None:
+                        p_meta = self._checkpointer.load_session(task_id)
+                    if not isinstance(p_meta, dict):
+                        recorder.mark_terminated("blocked_approval_mismatch", completed=False)
+                        return {
+                            "pre_check_route": "stop",
+                            "recovery_action": "STOP",
+                            "termination_reason": "blocked_approval_mismatch",
+                            "messages": [{"role": "system", "content": "Missing persisted approval metadata"}],
+                        }
+                    p_exp = p_meta.get("approval_expires_at")
+                    if p_exp is not None and time.time() > float(p_exp):
+                        recorder.mark_terminated("blocked_approval_expired", completed=False)
+                        return {
+                            "pre_check_route": "stop",
+                            "recovery_action": "STOP",
+                            "termination_reason": "blocked_approval_expired",
+                            "messages": [{"role": "system", "content": "Persisted approval expired"}],
+                        }
+                    p_fp = p_meta.get("approved_call_fingerprint")
+                    p_tool = p_meta.get("approved_tool")
+                    p_target = p_meta.get("approved_target")
+                    if (
+                        p_meta.get("task_id") != task_id
+                        or not isinstance(p_fp, str)
+                        or p_fp != fp
+                        or not isinstance(p_tool, str)
+                        or p_tool != tool_name
+                        or (p_target is not None and p_target != target)
+                    ):
+                        recorder.mark_terminated("blocked_approval_mismatch", completed=False)
+                        return {
+                            "pre_check_route": "stop",
+                            "recovery_action": "STOP",
+                            "termination_reason": "blocked_approval_mismatch",
+                            "messages": [{"role": "system", "content": "Persisted approval metadata mismatch"}],
+                        }
 
             # 3. Intercept destructive operations BEFORE calling tool_executor (TTL starts at request creation)
             if pre_risk == "destructive" and interrupt_enabled and not state.get("human_approved"):
@@ -582,6 +644,9 @@ class LoopGuardLangGraphRunner:
                 graph_node="execute_tool",
                 risk_level=effective_risk,
             )
+
+            if state.get("human_approved"):
+                active_persisted_ref[0] = None
 
             if heartbeat_lost.is_set():
                 # Preserve actual external outcome; record lease loss separately without implying cancellation.
@@ -927,6 +992,7 @@ class LoopGuardLangGraphRunner:
         stats = {"wasted_calls": 0}
         lease_ref: list[Any] = [None, 30.0, None]
         approval_ttl_ref: list[float | None] = [eff_ttl]
+        persisted_approval_ref: list[dict[str, Any] | None] = [None]
 
         app = self._build_graph(
             task_id=task_id,
@@ -940,6 +1006,7 @@ class LoopGuardLangGraphRunner:
             interrupt_enabled=interrupt_enabled,
             lease_ref=lease_ref,
             approval_ttl_ref=approval_ttl_ref,
+            persisted_approval_ref=persisted_approval_ref,
         )
 
         initial_state: AgentState = {
@@ -985,6 +1052,31 @@ class LoopGuardLangGraphRunner:
             if req_at is None and eff_ttl is not None:
                 req_at = time.time()
                 exp_at = req_at + float(eff_ttl)
+            persisted_payload = {
+                "task_id": task_id,
+                "task": task,
+                "max_budget": max_budget,
+                "approved_tools": sorted(eff_approved) if eff_approved is not None else None,
+                "tool_risk_levels": dict(self.tool_risk_levels),
+                "strict_tool_authorization": eff_strict,
+                "interrupt_enabled": interrupt_enabled,
+                "wasted_calls": stats["wasted_calls"],
+                "events": [ev.model_dump(mode="json") for ev in recorder.events],
+                "outcomes": [out.model_dump(mode="json") for out in outcomes],
+                "audit_log": list(controller.audit_log),
+                "eval_seen_ids": sorted(eval_state["seen_ids"]),
+                "eval_seen_semantic_keys": sorted(eval_state["seen_semantic_keys"]),
+                "approval_status": "PENDING_APPROVAL",
+                "approval_requested_at": req_at,
+                "approval_expires_at": exp_at,
+                "approved_tool": intr_val.get("tool") if isinstance(intr_val, dict) else None,
+                "approved_target": intr_val.get("target") if isinstance(intr_val, dict) else None,
+                "fencing_scope": SQLiteCheckpointSaver.canonical_fencing_scope(
+                    intr_val.get("target") if isinstance(intr_val, dict) else None
+                ),
+                "approved_call_fingerprint": intr_val.get("fingerprint") if isinstance(intr_val, dict) else None,
+            }
+            persisted_approval_ref[0] = persisted_payload
             with self._session_lock:
                 self._sessions[task_id] = {
                     "app": app,
@@ -994,6 +1086,7 @@ class LoopGuardLangGraphRunner:
                     "stats": stats,
                     "controller": controller,
                     "lease_ref": lease_ref,
+                    "persisted_approval_ref": persisted_approval_ref,
                     "approval_status": "PENDING_APPROVAL",
                     "approval_requested_at": req_at,
                     "approval_expires_at": exp_at,
@@ -1001,30 +1094,7 @@ class LoopGuardLangGraphRunner:
             if isinstance(self._checkpointer, SQLiteCheckpointSaver):
                 self._checkpointer.save_session(
                     task_id,
-                    {
-                        "task_id": task_id,
-                        "task": task,
-                        "max_budget": max_budget,
-                        "approved_tools": sorted(eff_approved) if eff_approved is not None else None,
-                        "tool_risk_levels": dict(self.tool_risk_levels),
-                        "strict_tool_authorization": eff_strict,
-                        "interrupt_enabled": interrupt_enabled,
-                        "wasted_calls": stats["wasted_calls"],
-                        "events": [ev.model_dump(mode="json") for ev in recorder.events],
-                        "outcomes": [out.model_dump(mode="json") for out in outcomes],
-                        "audit_log": list(controller.audit_log),
-                        "eval_seen_ids": sorted(eval_state["seen_ids"]),
-                        "eval_seen_semantic_keys": sorted(eval_state["seen_semantic_keys"]),
-                        "approval_status": "PENDING_APPROVAL",
-                        "approval_requested_at": req_at,
-                        "approval_expires_at": exp_at,
-                        "approved_tool": intr_val.get("tool") if isinstance(intr_val, dict) else None,
-                        "approved_target": intr_val.get("target") if isinstance(intr_val, dict) else None,
-                        "fencing_scope": SQLiteCheckpointSaver.canonical_fencing_scope(
-                            intr_val.get("target") if isinstance(intr_val, dict) else None
-                        ),
-                        "approved_call_fingerprint": intr_val.get("fingerprint") if isinstance(intr_val, dict) else None,
-                    },
+                    persisted_payload,
                     status="PENDING_APPROVAL",
                 )
 
@@ -1110,6 +1180,7 @@ class LoopGuardLangGraphRunner:
                 }
                 stats = {"wasted_calls": persisted["wasted_calls"]}
                 lease_ref_reconstructed: list[Any] = [lease_token, lease_seconds, fencing_generation]
+                persisted_ref_reconstructed: list[dict[str, Any] | None] = [persisted]
                 app = self._build_graph(
                     task_id=task_id,
                     agent=agent,
@@ -1121,6 +1192,7 @@ class LoopGuardLangGraphRunner:
                     stats=stats,
                     interrupt_enabled=persisted["interrupt_enabled"],
                     lease_ref=lease_ref_reconstructed,
+                    persisted_approval_ref=persisted_ref_reconstructed,
                 )
                 session = {
                     "app": app,
@@ -1130,6 +1202,7 @@ class LoopGuardLangGraphRunner:
                     "stats": stats,
                     "controller": controller,
                     "lease_ref": lease_ref_reconstructed,
+                    "persisted_approval_ref": persisted_ref_reconstructed,
                     "approval_status": "RESUMING",
                     "approval_requested_at": persisted.get("approval_requested_at"),
                     "approval_expires_at": persisted.get("approval_expires_at"),
@@ -1144,6 +1217,8 @@ class LoopGuardLangGraphRunner:
                 session["lease_ref"][0] = lease_token
                 session["lease_ref"][1] = lease_seconds
                 session["lease_ref"][2] = fencing_generation
+                if "persisted_approval_ref" in session:
+                    session["persisted_approval_ref"][0] = persisted
                 session["approval_status"] = "RESUMING"
             else:
                 raise KeyError(f"No pending approval session found for task_id='{task_id}'")
