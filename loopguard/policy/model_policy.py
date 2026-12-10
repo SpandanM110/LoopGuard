@@ -15,7 +15,7 @@ from loopguard.schemas import (
     Trajectory,
 )
 
-DEFAULT_MODEL_PATH = Path("models/loopguard_policy_v1.joblib")
+DEFAULT_MODEL_PATH = Path(__file__).resolve().parent.parent.parent / "models" / "loopguard_policy_v1.joblib"
 
 
 def build_feature_row(task: str, features: ProgressFeatures) -> dict[str, Any]:

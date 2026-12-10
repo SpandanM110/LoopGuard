@@ -19,6 +19,8 @@ dependencies = [
     "scikit-learn>=1.5.0",
     "python-dotenv>=1.0.0",
     "pyyaml>=6.0.0",
+    "streamlit>=1.38.0",
+    "adaption>=0.21.0",
 ]
 
 [project.optional-dependencies]
@@ -29,3 +31,6 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+
+[tool.setuptools.packages.find]
+include = ["loopguard*"]

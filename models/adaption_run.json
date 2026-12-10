@@ -1,0 +1,8 @@
+{
+  "uploaded_at": "2026-12-10T04:49:34.597943+00:00",
+  "dataset_id": "11a7b00c-078b-4d10-bcac-3eafbc107885",
+  "dataset_file": "data\\processed\\adaption_sft_flat.jsonl",
+  "model": "Qwen/Qwen3.5-2B",
+  "autoscientist_run_id": "c35104f5-84b5-4bce-ac6d-3d5099f30613",
+  "autoscientist_status": "running"
+}

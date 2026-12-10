@@ -116,6 +116,19 @@ python -m training.train
 python -m training.evaluate_model
 ```
 
+### 5. Run the P2 400-case benchmark, FastAPI API, and Streamlit dashboard
+
+```powershell
+# 400-case benchmark & ablation studies
+python -m loopguard.evaluation.ablation
+
+# FastAPI runtime service
+uvicorn app.main:app --reload
+
+# Streamlit demonstration dashboard
+streamlit run app/dashboard.py
+```
+
 ---
 
 ## Benchmark Results
@@ -148,6 +161,18 @@ Evaluated using [`benchmarks/benchmark_config.yaml`](benchmarks/benchmark_config
 | Wasted Call Reduction (WCR) | — | **72.29%** | **72.29%** |
 | False Intervention Rate (FIR) | — | **0.00%** | **0.00%** |
 
+### P2 400-Case Benchmark (50 seeds × 8 families, unseen seeds 100–149)
+
+| Metric | Unprotected | Rule-Based | Adaptive Learned |
+|---|---:|---:|---:|
+| Completed Tasks | 150 / 400 | 400 / 400 | 400 / 400 |
+| Task Completion Rate (TCR) | 37.50% | **100.00%** | **100.00%** |
+| Wasted Tool Calls | 2,075 | 576 | 576 |
+| Wasted Call Reduction (WCR) | — | **72.24%** | **72.24%** |
+| False Intervention Rate (FIR) | — | **0.00%** | **0.00%** |
+
+See [`BENCHMARK.md`](BENCHMARK.md) and [`EXPERIMENTS.md`](EXPERIMENTS.md) for ablation studies.
+
 ---
 
 ## Repository Structure
@@ -155,10 +180,17 @@ Evaluated using [`benchmarks/benchmark_config.yaml`](benchmarks/benchmark_config
 ```text
 LoopGuard/
 ├── README.md
+├── ARCHITECTURE.md
+├── DATASET.md
+├── EXPERIMENTS.md
+├── BENCHMARK.md
 ├── LICENSE
 ├── pyproject.toml
 ├── requirements.txt
 ├── .env.example
+├── app/
+│   ├── main.py                    # FastAPI runtime API (/health, /scenarios, /run, /benchmark)
+│   └── dashboard.py               # Streamlit demonstration dashboard (Demo A, B, C + charts)
 ├── benchmarks/
 │   ├── benchmark_config.yaml
 │   └── results/
@@ -181,7 +213,8 @@ LoopGuard/
 │   └── evaluation/
 │       ├── metrics.py             # TCR, RSR, FIR, WCR calculations
 │       ├── outcomes.py            # Intervention outcome summaries
-│       └── runner.py              # Reproducible benchmark CLI
+│       ├── runner.py              # P0 reproducible benchmark CLI
+│       └── ablation.py            # P2 400-case benchmark & ablation suite
 ├── simulator/
 │   ├── tools.py                   # Deterministic mock tools
 │   ├── scenarios.py               # 8-family scenario generator
@@ -194,6 +227,7 @@ LoopGuard/
 ├── data/                          # Generated train/validation/test JSONL splits
 ├── models/                        # Versioned policy artifacts & metadata
 └── tests/
+    ├── test_api.py
     ├── test_controller.py
     ├── test_features.py
     ├── test_langgraph_adapter.py
@@ -211,8 +245,8 @@ LoopGuard/
   - Pydantic schemas, JSONL trajectory recorder, deterministic 8-family simulator, task-aware feature extractor, rule-based policy, and reproducible benchmark runner.
 - **P1 — Dataset, Learned Policy, LangGraph & Safety Controller** *(Complete)*
   - Leakage-free JSONL dataset generator (2,046 examples), Adaption SFT export, trained `LearnedModelPolicy`, explicit LangGraph `StateGraph` adapter with `MemorySaver`, and fail-closed `SafetyController`.
-- **P2 — Full Benchmark, Demo UI & Release** *(Planned)*
-  - 400-case evaluation + ablation studies, FastAPI backend, and Streamlit demonstration dashboard.
+- **P2 — Full Benchmark, Demo UI & Release** *(Complete)*
+  - 400-case evaluation + ablation studies, FastAPI runtime API, Streamlit demonstration dashboard, and release documentation.
 
 ---
 
