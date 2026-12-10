@@ -87,6 +87,7 @@ cd LoopGuard
 python -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
+pip install -e . --no-deps
 ```
 
 ### 2. Run the test suite
@@ -129,6 +130,14 @@ uvicorn app.main:app --reload
 streamlit run app/dashboard.py
 ```
 
+### 6. Adaption Adaptive Data & AutoScientist SFT *(Optional Cloud Training)*
+
+Set `ADAPTION_API_KEY` in `.env` (see [`.env.example`](.env.example)), then upload the dataset and launch AutoScientist:
+
+```powershell
+python -m training.run_adaption
+```
+
 ---
 
 ## Benchmark Results
@@ -151,7 +160,9 @@ Evaluated using [`benchmarks/benchmark_config.yaml`](benchmarks/benchmark_config
 
 - **Held-out classification (377 examples, zero seed overlap):**
   - E1 Naive Loop Detector: **45.62%** accuracy
+  - E1-LLM Zero-Shot `AdaptionLLMPolicy` (`gemma-4-26b-a4b-it`, 18-example stratified sample): **61.11%** accuracy (**0.97 s/example**)
   - E2 Learned Policy (`HistGradientBoostingClassifier + TF-IDF`): **100.00%** accuracy (**0.39 ms/example** average inference latency)
+  - E3 Adaption AutoScientist SFT (`Qwen/Qwen3.5-2B`, 1,427 examples): **succeeded** (`3/3` iterations, `best_win_rate: 0.564`; metadata in [`models/adaption_run.json`](models/adaption_run.json))
 - **End-to-end LangGraph `StateGraph` execution (with `SafetyController` & `MemorySaver`):**
 
 | Metric | Unprotected | Rule-Based | Adaptive Learned |
@@ -209,7 +220,8 @@ LoopGuard/
 │   ├── policy/
 │   │   ├── interface.py           # Abstract RecoveryPolicy interface
 │   │   ├── rule_policy.py         # Configurable rule-based baseline policy
-│   │   └── model_policy.py        # Runtime wrapper for the trained recovery-policy model
+│   │   ├── model_policy.py        # Runtime wrapper for the trained recovery-policy model
+│   │   └── adaption_policy.py     # Adaption hosted LLM recovery-policy wrapper
 │   └── evaluation/
 │       ├── metrics.py             # TCR, RSR, FIR, WCR calculations
 │       ├── outcomes.py            # Intervention outcome summaries
@@ -222,6 +234,7 @@ LoopGuard/
 ├── training/
 │   ├── generate_dataset.py        # Leakage-free canonical JSONL dataset generator
 │   ├── prepare_adaption.py        # Adaption SFT instruction/completion JSONL exporter
+│   ├── run_adaption.py            # Adaption dataset upload & AutoScientist SFT launcher
 │   ├── train.py                   # Model training & metadata versioning
 │   └── evaluate_model.py          # Held-out & LangGraph runtime evaluation
 ├── data/                          # Generated train/validation/test JSONL splits
