@@ -13,5 +13,6 @@
     "RETRY_MODIFIED",
     "SWITCH_TOOL"
   ],
-  "artifact_path": "models\\loopguard_policy_v1.joblib"
+  "artifact_path": "models\\loopguard_policy_v1.joblib",
+  "artifact_sha256": "ff4f729bef16c806998b2212633f8198bcea4f41b73e7a7536eee5b7fe2e9afc"
 }

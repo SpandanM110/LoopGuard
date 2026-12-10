@@ -166,7 +166,7 @@ class SQLiteIdempotencyStore:
 
 
 class SafetyController:
-    """Wraps PolicyValidator with exception-safe inference, fail-closed auth, and atomic idempotency."""
+    """Wraps PolicyValidator with exception-safe inference, fail-closed auth, schema validation, and atomic idempotency."""
 
     def __init__(
         self,
@@ -175,6 +175,7 @@ class SafetyController:
         tool_risk_levels: dict[str, ToolRiskLevel] | None = None,
         strict_tool_authorization: bool = True,
         idempotency_store: InMemoryIdempotencyStore | SQLiteIdempotencyStore | None = None,
+        tool_arg_schemas: dict[str, Any] | None = None,
     ) -> None:
         self.config = config or SafetyConfig()
         self.validator = PolicyValidator(self.config)
@@ -182,8 +183,45 @@ class SafetyController:
         self.tool_risk_levels = tool_risk_levels or {}
         self.strict_tool_authorization = strict_tool_authorization
         self.idempotency_store = idempotency_store or InMemoryIdempotencyStore()
+        self.tool_arg_schemas = tool_arg_schemas or {}
         self._lock = threading.Lock()
         self.audit_log: list[dict[str, Any]] = []
+
+    def validate_tool_arguments(self, tool_name: str, arguments: Any) -> tuple[bool, str | None]:
+        """Validate tool arguments against a registered Pydantic model or schema dict before execution."""
+        if not isinstance(arguments, dict):
+            return False, "Tool arguments must be a dictionary"
+        schema = self.tool_arg_schemas.get(tool_name)
+        if schema is None:
+            return True, None
+        # Pydantic BaseModel class support
+        if isinstance(schema, type) and hasattr(schema, "model_validate"):
+            try:
+                schema.model_validate(arguments)
+                return True, None
+            except Exception as exc:
+                return False, f"Argument schema validation failed: {exc}"
+        if isinstance(schema, dict):
+            required = schema.get("required", [])
+            for req in required:
+                if req not in arguments or arguments[req] is None or arguments[req] == "":
+                    return False, f"Missing or empty required argument: {req}"
+            allowed = schema.get("allowed_keys")
+            if allowed is not None:
+                extra = set(arguments.keys()) - set(allowed)
+                if extra:
+                    return False, f"Unexpected arguments: {sorted(extra)}"
+            types_map: dict[str, Any] = schema.get("types", {})
+            for key, expected_type in types_map.items():
+                if key in arguments and not isinstance(arguments[key], expected_type):
+                    return False, f"Invalid type for argument '{key}'"
+        return True, None
+
+    @staticmethod
+    def max_risk(pre_risk: ToolRiskLevel, reported_risk: ToolRiskLevel) -> ToolRiskLevel:
+        """Prevent untrusted executor responses from lowering pre-execution risk classification."""
+        order: dict[ToolRiskLevel, int] = {"low": 0, "medium": 1, "high": 2, "destructive": 3}
+        return pre_risk if order.get(pre_risk, 2) >= order.get(reported_risk, 0) else reported_risk
 
     def get_tool_risk(self, tool_name: str) -> ToolRiskLevel:
         """Return pre-execution risk classification; unknown tools fail closed as 'high'."""

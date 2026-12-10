@@ -106,9 +106,11 @@ class AgentState(TypedDict):
     termination_reason: str
     human_approved: bool | None
     approval_status: ApprovalStatus
+    approved_tool: str | None
     approved_call_fingerprint: str | None
     approved_target: str | None
     approval_actor: str | None
+    approval_requested_at: float | None
     approval_expires_at: float | None
     idempotency_key: str | None
     pre_check_route: str
@@ -146,6 +148,10 @@ class LoopGuardLangGraphRunner:
         use_human_interrupt: bool = True,
         idempotency_store: InMemoryIdempotencyStore | SQLiteIdempotencyStore | None = None,
         durable_db_path: str | None = None,
+        tool_arg_schemas: dict[str, Any] | None = None,
+        approval_ttl_seconds: float | None = 300.0,
+        authorized_operators: set[str] | None = None,
+        operator_token_verifier: Callable[[str, str | None], bool] | None = None,
     ) -> None:
         self.policy = policy
         self.safety_config = safety_config or SafetyConfig()
@@ -157,6 +163,10 @@ class LoopGuardLangGraphRunner:
         self.strict_tool_authorization = strict_tool_authorization
         self.use_human_interrupt = use_human_interrupt
         self.durable_db_path = durable_db_path
+        self.tool_arg_schemas = tool_arg_schemas or {}
+        self.approval_ttl_seconds = approval_ttl_seconds
+        self.authorized_operators = authorized_operators
+        self.operator_token_verifier = operator_token_verifier
         if idempotency_store is not None:
             self.idempotency_store: InMemoryIdempotencyStore | SQLiteIdempotencyStore = idempotency_store
         elif durable_db_path is not None:
@@ -222,8 +232,12 @@ class LoopGuardLangGraphRunner:
         stats: dict[str, int],
         interrupt_enabled: bool,
         lease_ref: list[Any] | None = None,
+        approval_ttl_ref: list[float | None] | None = None,
     ) -> Any:
         active_lease_ref: list[Any] = lease_ref if lease_ref is not None else [None, 30.0, None]
+        active_ttl_ref: list[float | None] = (
+            approval_ttl_ref if approval_ttl_ref is not None else [self.approval_ttl_seconds]
+        )
 
         def _verify_and_renew_lease() -> bool:
             if active_lease_ref[0] is not None and isinstance(self._checkpointer, SQLiteCheckpointSaver):
@@ -290,7 +304,25 @@ class LoopGuardLangGraphRunner:
                     "messages": [{"role": "system", "content": f"Blocked unauthorized tool: {tool_name}"}],
                 }
 
-            # 2. Verify approval binding (tool, normalized args, target, actor, expiry)
+            # 1b. Schema validation of tool arguments BEFORE approval or execution
+            args_ok, args_err = controller.validate_tool_arguments(tool_name, args)
+            if not args_ok:
+                controller.audit_log.append(
+                    {
+                        "event": "blocked_invalid_arguments",
+                        "tool": tool_name,
+                        "error": args_err,
+                    }
+                )
+                recorder.mark_terminated(f"blocked_invalid_arguments: {args_err}", completed=False)
+                return {
+                    "pre_check_route": "stop",
+                    "recovery_action": "STOP",
+                    "termination_reason": f"blocked_invalid_arguments: {args_err}",
+                    "messages": [{"role": "system", "content": f"Blocked invalid tool arguments: {args_err}"}],
+                }
+
+            # 2. Verify approval binding (task, tool, normalized args, target, actor, expiry)
             if state.get("human_approved") and state.get("approved_call_fingerprint") is not None:
                 exp = state.get("approval_expires_at")
                 if exp is not None and time.time() > float(exp):
@@ -301,8 +333,11 @@ class LoopGuardLangGraphRunner:
                         "termination_reason": "blocked_approval_expired",
                         "messages": [{"role": "system", "content": "Human approval expired"}],
                     }
-                if fp != state.get("approved_call_fingerprint") or (
-                    state.get("approved_target") is not None and target != state.get("approved_target")
+                if (
+                    state.get("task_id") != task_id
+                    or (state.get("approved_tool") is not None and tool_name != state.get("approved_tool"))
+                    or fp != state.get("approved_call_fingerprint")
+                    or (state.get("approved_target") is not None and target != state.get("approved_target"))
                 ):
                     recorder.mark_terminated("blocked_approval_mismatch", completed=False)
                     return {
@@ -312,13 +347,19 @@ class LoopGuardLangGraphRunner:
                         "messages": [{"role": "system", "content": "Approved action/target/arguments mismatch"}],
                     }
 
-            # 3. Intercept destructive operations BEFORE calling tool_executor
+            # 3. Intercept destructive operations BEFORE calling tool_executor (TTL starts at request creation)
             if pre_risk == "destructive" and interrupt_enabled and not state.get("human_approved"):
+                req_at = time.time()
+                ttl = active_ttl_ref[0]
+                exp_at = (req_at + float(ttl)) if ttl is not None else None
                 return {
                     "pre_check_route": "ask_human",
                     "recovery_action": "ASK_HUMAN",
+                    "approved_tool": tool_name,
                     "approved_call_fingerprint": fp,
                     "approved_target": target,
+                    "approval_requested_at": req_at,
+                    "approval_expires_at": exp_at,
                 }
 
             # 4. Atomic idempotency reservation BEFORE calling tool_executor
@@ -452,7 +493,7 @@ class LoopGuardLangGraphRunner:
                     "state_changed": getattr(raw_res, "state_changed", False),
                 }
 
-            effective_risk: ToolRiskLevel = pre_risk if pre_risk != "low" else risk
+            effective_risk: ToolRiskLevel = controller.max_risk(pre_risk, risk)
             controller.complete_tool_execution(
                 tool_name, args, pre_risk, error=err, uncertain=uncertain
             )
@@ -508,7 +549,12 @@ class LoopGuardLangGraphRunner:
                     "completed": False,
                     "termination_reason": "lease_lost_after_dispatch",
                     "human_approved": None,
+                    "approved_tool": None,
                     "approved_call_fingerprint": None,
+                    "approved_target": None,
+                    "approval_actor": None,
+                    "approval_requested_at": None,
+                    "approval_expires_at": None,
                 }
 
             return {
@@ -517,9 +563,11 @@ class LoopGuardLangGraphRunner:
                 "completed": event.task_completed,
                 "termination_reason": "task_completed" if event.task_completed else state["termination_reason"],
                 "human_approved": None,
+                "approved_tool": None,
                 "approved_call_fingerprint": None,
                 "approved_target": None,
                 "approval_actor": None,
+                "approval_requested_at": None,
                 "approval_expires_at": None,
             }
 
@@ -657,21 +705,26 @@ class LoopGuardLangGraphRunner:
 
         def ask_human_node(state: AgentState) -> dict[str, Any]:
             actor: str | None = None
-            expires_at: float | None = None
+            expires_at: float | None = state.get("approval_expires_at")
             if interrupt_enabled:
                 raw_reply = interrupt(
                     {
+                        "task_id": task_id,
                         "task": state["task"],
                         "tool": state["current_tool"],
                         "args": state["current_args"],
                         "target": _extract_target(state["current_args"]),
                         "fingerprint": state.get("approved_call_fingerprint"),
+                        "requested_at": state.get("approval_requested_at"),
+                        "expires_at": expires_at,
                     }
                 )
                 if isinstance(raw_reply, dict):
                     approved = bool(raw_reply.get("approved", False))
                     actor = raw_reply.get("actor")
-                    expires_at = raw_reply.get("expires_at")
+                    if raw_reply.get("expires_at") is not None:
+                        reply_exp = float(raw_reply["expires_at"])
+                        expires_at = min(float(expires_at), reply_exp) if expires_at is not None else reply_exp
                 else:
                     approved = bool(raw_reply)
             else:
@@ -686,6 +739,7 @@ class LoopGuardLangGraphRunner:
                     "tool": state["current_tool"],
                     "target": _extract_target(state["current_args"]),
                     "fingerprint": state.get("approved_call_fingerprint"),
+                    "requested_at": state.get("approval_requested_at"),
                     "expires_at": expires_at,
                 }
             )
@@ -795,6 +849,7 @@ class LoopGuardLangGraphRunner:
         approved_tools: set[str] | None = None,
         strict_tool_authorization: bool | None = None,
         idempotency_store: InMemoryIdempotencyStore | SQLiteIdempotencyStore | None = None,
+        approval_ttl_seconds: float | None = None,
     ) -> GenericRunResult:
         """Protect an arbitrary agent + tool_executor inside an explicit LangGraph StateGraph."""
         interrupt_enabled = self.use_human_interrupt if use_human_interrupt is None else use_human_interrupt
@@ -803,6 +858,7 @@ class LoopGuardLangGraphRunner:
             self.strict_tool_authorization if strict_tool_authorization is None else strict_tool_authorization
         )
         eff_store = self.idempotency_store if idempotency_store is None else idempotency_store
+        eff_ttl = self.approval_ttl_seconds if approval_ttl_seconds is None else approval_ttl_seconds
 
         recorder = TrajectoryRecorder(task_id=task_id, task=task, max_budget=max_budget)
         controller = SafetyController(
@@ -811,11 +867,13 @@ class LoopGuardLangGraphRunner:
             tool_risk_levels=self.tool_risk_levels,
             strict_tool_authorization=eff_strict,
             idempotency_store=eff_store,
+            tool_arg_schemas=self.tool_arg_schemas,
         )
         outcomes: list[RecoveryOutcome] = []
         eval_state: dict[str, Any] = {"seen_ids": set(), "seen_semantic_keys": set()}
         stats = {"wasted_calls": 0}
         lease_ref: list[Any] = [None, 30.0, None]
+        approval_ttl_ref: list[float | None] = [eff_ttl]
 
         app = self._build_graph(
             task_id=task_id,
@@ -828,6 +886,7 @@ class LoopGuardLangGraphRunner:
             stats=stats,
             interrupt_enabled=interrupt_enabled,
             lease_ref=lease_ref,
+            approval_ttl_ref=approval_ttl_ref,
         )
 
         initial_state: AgentState = {
@@ -852,9 +911,11 @@ class LoopGuardLangGraphRunner:
             "termination_reason": "",
             "human_approved": None,
             "approval_status": "NONE",
+            "approved_tool": None,
             "approved_call_fingerprint": None,
             "approved_target": None,
             "approval_actor": None,
+            "approval_requested_at": None,
             "approval_expires_at": None,
             "idempotency_key": None,
             "pre_check_route": "execute_tool",
@@ -864,6 +925,13 @@ class LoopGuardLangGraphRunner:
         output_state = app.invoke(initial_state, config=config)
 
         if "__interrupt__" in output_state:
+            interrupts = output_state.get("__interrupt__", [])
+            intr_val = interrupts[0].value if interrupts and hasattr(interrupts[0], "value") else {}
+            req_at = intr_val.get("requested_at") if isinstance(intr_val, dict) else None
+            exp_at = intr_val.get("expires_at") if isinstance(intr_val, dict) else None
+            if req_at is None and eff_ttl is not None:
+                req_at = time.time()
+                exp_at = req_at + float(eff_ttl)
             with self._session_lock:
                 self._sessions[task_id] = {
                     "app": app,
@@ -874,6 +942,8 @@ class LoopGuardLangGraphRunner:
                     "controller": controller,
                     "lease_ref": lease_ref,
                     "approval_status": "PENDING_APPROVAL",
+                    "approval_requested_at": req_at,
+                    "approval_expires_at": exp_at,
                 }
             if isinstance(self._checkpointer, SQLiteCheckpointSaver):
                 self._checkpointer.save_session(
@@ -883,6 +953,7 @@ class LoopGuardLangGraphRunner:
                         "task": task,
                         "max_budget": max_budget,
                         "approved_tools": sorted(eff_approved) if eff_approved is not None else None,
+                        "tool_risk_levels": dict(self.tool_risk_levels),
                         "strict_tool_authorization": eff_strict,
                         "interrupt_enabled": interrupt_enabled,
                         "wasted_calls": stats["wasted_calls"],
@@ -892,6 +963,11 @@ class LoopGuardLangGraphRunner:
                         "eval_seen_ids": sorted(eval_state["seen_ids"]),
                         "eval_seen_semantic_keys": sorted(eval_state["seen_semantic_keys"]),
                         "approval_status": "PENDING_APPROVAL",
+                        "approval_requested_at": req_at,
+                        "approval_expires_at": exp_at,
+                        "approved_tool": intr_val.get("tool") if isinstance(intr_val, dict) else None,
+                        "approved_target": intr_val.get("target") if isinstance(intr_val, dict) else None,
+                        "approved_call_fingerprint": intr_val.get("fingerprint") if isinstance(intr_val, dict) else None,
                     },
                     status="PENDING_APPROVAL",
                 )
@@ -906,9 +982,15 @@ class LoopGuardLangGraphRunner:
         tool_executor: Callable[[str, dict[str, Any]], Any] | None = None,
         lease_seconds: float = 30.0,
         actor: str = "operator",
-        approval_ttl_seconds: float | None = 300.0,
+        operator_token: str | None = None,
+        approval_ttl_seconds: float | None = None,
     ) -> GenericRunResult:
-        """Resume a paused human-approval execution atomically across processes."""
+        """Resume a paused human-approval execution with operator auth and creation-time TTL checks."""
+        if self.authorized_operators is not None and actor not in self.authorized_operators:
+            raise PermissionError(f"Operator '{actor}' is not authorized to approve or reject '{task_id}'")
+        if self.operator_token_verifier is not None and not self.operator_token_verifier(actor, operator_token):
+            raise PermissionError(f"Operator '{actor}' failed authentication")
+
         persisted: dict[str, Any] | None = None
         lease_token: str | None = None
         fencing_generation: int | None = None
@@ -939,12 +1021,14 @@ class LoopGuardLangGraphRunner:
                 recorder.trajectory.events = [
                     ToolEvent.model_validate(ev) for ev in persisted.get("events", [])
                 ]
+                persisted_risks = persisted.get("tool_risk_levels", self.tool_risk_levels)
                 controller = SafetyController(
                     config=self.safety_config,
                     approved_tools=set(persisted["approved_tools"]) if persisted["approved_tools"] is not None else None,
-                    tool_risk_levels=self.tool_risk_levels,
+                    tool_risk_levels=persisted_risks,
                     strict_tool_authorization=persisted["strict_tool_authorization"],
                     idempotency_store=self.idempotency_store,
+                    tool_arg_schemas=self.tool_arg_schemas,
                 )
                 controller.audit_log = list(persisted.get("audit_log", []))
                 outcomes = [
@@ -977,6 +1061,8 @@ class LoopGuardLangGraphRunner:
                     "controller": controller,
                     "lease_ref": lease_ref_reconstructed,
                     "approval_status": "RESUMING",
+                    "approval_requested_at": persisted.get("approval_requested_at"),
+                    "approval_expires_at": persisted.get("approval_expires_at"),
                 }
                 self._sessions[task_id] = session
             elif session is not None:
@@ -999,10 +1085,42 @@ class LoopGuardLangGraphRunner:
         stats = session["stats"]
         controller = session["controller"]
 
+        # Reject expired approval requests BEFORE accepting the approval decision
+        created_exp = session.get("approval_expires_at")
+        override_exp = (time.time() + float(approval_ttl_seconds)) if approval_ttl_seconds is not None else None
+        if created_exp is not None and override_exp is not None:
+            effective_exp: float | None = min(float(created_exp), override_exp)
+        else:
+            effective_exp = created_exp if created_exp is not None else override_exp
+
+        if effective_exp is not None and time.time() > float(effective_exp):
+            controller.audit_log.append(
+                {
+                    "event": "approval_rejected_expired",
+                    "actor": actor,
+                    "task_id": task_id,
+                    "expires_at": effective_exp,
+                }
+            )
+            recorder.mark_terminated("blocked_approval_expired", completed=False)
+            with self._session_lock:
+                session["lease_ref"][0] = None
+                session["lease_ref"][2] = None
+                self._sessions.pop(task_id, None)
+            if isinstance(self._checkpointer, SQLiteCheckpointSaver):
+                self._checkpointer.delete_session(task_id, lease_token=lease_token)
+            return GenericRunResult(
+                trajectory=recorder.trajectory,
+                outcomes=outcomes,
+                wasted_calls=stats["wasted_calls"],
+                audit_log=list(controller.audit_log),
+                approval_status="REJECTED",
+            )
+
         resume_payload = {
             "approved": bool(approved),
             "actor": actor,
-            "expires_at": (time.time() + approval_ttl_seconds) if approval_ttl_seconds is not None else None,
+            "expires_at": effective_exp,
         }
         try:
             output_state = app.invoke(Command(resume=resume_payload), config=config)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -314,25 +315,43 @@ elif view == "Approval Queue, Kill Switch & Durable State":
             "audit_log": res.audit_log,
         }
 
-    st.subheader("Durable Human Approval Queue (SQLite-backed)")
+    st.subheader("Durable Human Approval Queue (4-Stage Lifecycle)")
     active_tid = st.session_state.hitl_active_task_id
     pending = saver.load_session(active_tid) if active_tid else None
     if active_tid and pending:
         with st.container(border=True):
+            exp_ts = pending.get("approval_expires_at")
+            ttl_remaining = max(0.0, float(exp_ts) - time.time()) if exp_ts else None
             st.markdown(f"**Pending Task:** `{active_tid}` — {pending.get('task')}")
-            st.json(
-                {
-                    "tool": "execute_sensitive_action",
-                    "target_id": target_id,
-                    "status": "PENDING_APPROVAL",
-                    "fencing_generation": saver.get_fencing_generation(active_tid) or 0,
-                }
-            )
+            s1, s2, s3 = st.columns(3)
+            with s1:
+                st.caption("1. Policy Recommendation")
+                st.json({"action": "ASK_HUMAN", "reason": "Destructive tool intercepted before dispatch"})
+            with s2:
+                st.caption("2. Safety Controller Decision")
+                st.json(
+                    {
+                        "authorized": True,
+                        "risk_level": "destructive",
+                        "pre_execution_blocked": True,
+                        "fencing_generation": saver.get_fencing_generation(active_tid) or 0,
+                    }
+                )
+            with s3:
+                st.caption("3. Operator Approval Request (Bound Context)")
+                st.json(
+                    {
+                        "tool": pending.get("approved_tool", "execute_sensitive_action"),
+                        "target": pending.get("approved_target", target_id),
+                        "fingerprint": pending.get("approved_call_fingerprint"),
+                        "ttl_remaining_sec": round(ttl_remaining, 1) if ttl_remaining is not None else None,
+                    }
+                )
             a1, a2, a3, a4 = st.columns([2, 1, 1, 1], vertical_alignment="bottom")
             with a1:
-                actor_name = st.text_input("Approving actor", value="alice_admin")
+                actor_name = st.text_input("Authenticated actor", value="alice_admin")
             with a2:
-                ttl_sec = st.number_input("Approval TTL (s)", min_value=5, max_value=3600, value=300)
+                ttl_sec = st.number_input("Approval TTL override (s)", min_value=5, max_value=3600, value=300)
             with a3:
                 if st.button("Approve & Resume", type="primary", icon=":material/check:", width="stretch"):
                     fresh_runner = LoopGuardLangGraphRunner(
@@ -355,6 +374,7 @@ elif view == "Approval Queue, Kill Switch & Durable State":
                         "termination_reason": res.trajectory.termination_reason,
                         "completed": res.trajectory.completed,
                         "events": len(res.trajectory.events),
+                        "last_observation": res.trajectory.events[-1].observation if res.trajectory.events else None,
                         "audit_log": res.audit_log,
                     }
                     st.rerun()
@@ -379,6 +399,7 @@ elif view == "Approval Queue, Kill Switch & Durable State":
                         "termination_reason": res.trajectory.termination_reason,
                         "completed": res.trajectory.completed,
                         "events": len(res.trajectory.events),
+                        "last_observation": res.trajectory.events[-1].observation if res.trajectory.events else None,
                         "audit_log": res.audit_log,
                     }
                     st.rerun()
@@ -387,12 +408,14 @@ elif view == "Approval Queue, Kill Switch & Durable State":
 
     if st.session_state.hitl_last_result:
         last = st.session_state.hitl_last_result
-        st.subheader("Latest Execution & Safety Audit Log")
+        st.subheader("4. External Execution Result, Idempotency & Safety Audit Log")
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Approval status", last["approval_status"])
         m2.metric("Completed", "Yes" if last["completed"] else "No")
         m3.metric("Termination reason", last["termination_reason"] or "-")
         m4.metric("Executed steps", last["events"])
+        if last.get("last_observation"):
+            st.json(last["last_observation"])
         if last["audit_log"]:
             st.dataframe(pd.DataFrame(last["audit_log"]), width="stretch", hide_index=True)
 
@@ -431,16 +454,19 @@ else:
     g1, g2 = st.columns(2)
     with g1:
         if lofo_data:
+            num_acc = lofo_data.get("macro_lofo_numeric_only_accuracy")
+            delta_str = f"+{(num_acc - lofo_data['macro_leave_one_family_out_accuracy']) * 100:.2f}% w/o TF-IDF" if num_acc else None
             st.metric(
                 "Macro Leave-One-Family-Out (12 families)",
                 f"{lofo_data['macro_leave_one_family_out_accuracy'] * 100:.2f}%",
+                delta=delta_str,
             )
             lofo_rows = [
                 {
                     "Held-out family": fam,
-                    "Accuracy": f"{s['accuracy'] * 100:.1f}%",
-                    "Mean confidence": s["mean_confidence"],
-                    "Low-conf OOD rate": f"{s['low_confidence_rate'] * 100:.1f}%",
+                    "Full Acc": f"{s['accuracy'] * 100:.1f}%",
+                    "Numeric-Only Acc": f"{s.get('numeric_only_accuracy', s['accuracy']) * 100:.1f}%",
+                    "Mean conf": s["mean_confidence"],
                     "n": s["test_examples"],
                 }
                 for fam, s in lofo_data["per_family"].items()

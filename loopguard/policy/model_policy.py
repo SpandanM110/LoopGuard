@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -51,6 +52,8 @@ class LearnedModelPolicy(RecoveryPolicy):
         model_path: str | Path = DEFAULT_MODEL_PATH,
         confidence_threshold: float = 0.55,
         fallback_policy: RecoveryPolicy | None = None,
+        expected_sha256: str | None = None,
+        verify_integrity: bool = True,
     ) -> None:
         self.model_path = Path(model_path)
         if not self.model_path.exists():
@@ -58,17 +61,28 @@ class LearnedModelPolicy(RecoveryPolicy):
                 f"Trained model artifact not found at {self.model_path}. "
                 "Run `python -m training.train` first."
             )
-        self.pipeline = joblib.load(self.model_path)
         self.confidence_threshold = confidence_threshold
         self.fallback_policy: RecoveryPolicy = fallback_policy or RuleBasedPolicy()
         self.model_version = "1.2.0"
+        meta_sha256: str | None = None
         meta_path = self.model_path.parent / "model_metadata.json"
         if meta_path.exists():
             try:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
                 self.model_version = str(meta.get("model_version", self.model_version))
+                meta_sha256 = meta.get("artifact_sha256")
             except Exception:
                 pass
+        target_hash = expected_sha256 or (meta_sha256 if verify_integrity and self.model_path.resolve() == DEFAULT_MODEL_PATH.resolve() else None)
+        if target_hash is not None:
+            actual_hash = hashlib.sha256(self.model_path.read_bytes()).hexdigest()
+            if actual_hash != target_hash:
+                raise ValueError(
+                    f"Model artifact integrity mismatch for {self.model_path}: "
+                    f"expected {target_hash}, got {actual_hash}"
+                )
+        self.artifact_sha256 = hashlib.sha256(self.model_path.read_bytes()).hexdigest()
+        self.pipeline = joblib.load(self.model_path)
 
     def decide(
         self,

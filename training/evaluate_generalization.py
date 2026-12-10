@@ -44,12 +44,12 @@ def _to_df(records: list[dict[str, Any]]) -> tuple[pd.DataFrame, list[str]]:
     return pd.DataFrame(rows), labels
 
 
-def _make_pipeline() -> Pipeline:
+def _make_pipeline(numeric_only: bool = False) -> Pipeline:
+    transformers: list[tuple[str, Any, Any]] = [("num", StandardScaler(), NUMERIC_COLS)]
+    if not numeric_only:
+        transformers.insert(0, ("text", TfidfVectorizer(max_features=128, ngram_range=(1, 2)), "text"))
     preprocessor = ColumnTransformer(
-        transformers=[
-            ("text", TfidfVectorizer(max_features=128, ngram_range=(1, 2)), "text"),
-            ("num", StandardScaler(), NUMERIC_COLS),
-        ],
+        transformers=transformers,
         sparse_threshold=0.0,
     )
     return Pipeline(
@@ -78,6 +78,7 @@ def run_lofo_and_calibration(
 
     per_family: dict[str, dict[str, Any]] = {}
     accs: list[float] = []
+    numeric_only_accs: list[float] = []
 
     for held in families:
         tr = [r for r in train_val if r["scenario_family"] != held]
@@ -86,27 +87,36 @@ def run_lofo_and_calibration(
             continue
         X_tr, y_tr = _to_df(tr)
         X_te, y_te = _to_df(te)
-        pipe = _make_pipeline()
+        pipe = _make_pipeline(numeric_only=False)
         pipe.fit(X_tr, y_tr)
         probs = pipe.predict_proba(X_te)
         preds = pipe.predict(X_te)
         max_confs = np.max(probs, axis=1)
         acc = float(accuracy_score(y_te, preds))
         accs.append(acc)
+
+        pipe_num = _make_pipeline(numeric_only=True)
+        pipe_num.fit(X_tr, y_tr)
+        num_acc = float(accuracy_score(y_te, pipe_num.predict(X_te)))
+        numeric_only_accs.append(num_acc)
+
         per_family[held] = {
             "train_examples": len(tr),
             "test_examples": len(te),
             "accuracy": round(acc, 4),
+            "numeric_only_accuracy": round(num_acc, 4),
             "mean_confidence": round(float(np.mean(max_confs)), 4),
             "low_confidence_rate": round(float(np.mean(max_confs < confidence_threshold)), 4),
         }
 
     macro_lofo_acc = round(float(np.mean(accs)), 4) if accs else 0.0
+    macro_num_only_acc = round(float(np.mean(numeric_only_accs)), 4) if numeric_only_accs else 0.0
     result = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "confidence_threshold": confidence_threshold,
         "num_families": len(per_family),
         "macro_leave_one_family_out_accuracy": macro_lofo_acc,
+        "macro_lofo_numeric_only_accuracy": macro_num_only_acc,
         "per_family": per_family,
     }
     out = Path(out_path)
@@ -117,10 +127,12 @@ def run_lofo_and_calibration(
 
 if __name__ == "__main__":
     res = run_lofo_and_calibration()
-    print(f"Macro LOFO accuracy across {res['num_families']} families: {res['macro_leave_one_family_out_accuracy']:.4f}")
+    print(
+        f"Macro LOFO accuracy (full={res['macro_leave_one_family_out_accuracy']:.4f}, "
+        f"numeric_only={res['macro_lofo_numeric_only_accuracy']:.4f}) across {res['num_families']} families"
+    )
     for fam, stats in res["per_family"].items():
         print(
-            f"  {fam}: acc={stats['accuracy']:.4f}, "
-            f"mean_conf={stats['mean_confidence']:.4f}, "
-            f"low_conf_rate={stats['low_confidence_rate']:.4f} (n={stats['test_examples']})"
+            f"  {fam}: acc={stats['accuracy']:.4f}, num_only={stats['numeric_only_accuracy']:.4f}, "
+            f"mean_conf={stats['mean_confidence']:.4f} (n={stats['test_examples']})"
         )
