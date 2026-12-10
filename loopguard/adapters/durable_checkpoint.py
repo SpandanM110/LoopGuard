@@ -3,11 +3,27 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import threading
 import time
 import uuid
 from typing import Any, Iterator, Sequence
+
+
+def parse_persisted_expiry(value: Any) -> tuple[bool, float | None]:
+    """Parse an optional persisted timestamp, rejecting bool, non-finite, or non-positive values."""
+    if value is None:
+        return True, None
+    if isinstance(value, bool):
+        return False, None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return False, None
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        return False, None
+    return True, parsed
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
@@ -488,25 +504,24 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                     conn.execute("ROLLBACK")
                     return None
                 status, cur_exp, cur_gen, sess_json = row
+                cur_exp_ok, cur_exp_val = parse_persisted_expiry(cur_exp)
                 can_claim = (status == "PENDING_APPROVAL") or (
-                    status == "RESUMING" and cur_exp is not None and float(cur_exp) < now
+                    status == "RESUMING" and cur_exp_ok and cur_exp_val is not None and cur_exp_val < now
                 )
                 if not can_claim:
                     conn.execute("ROLLBACK")
                     return None
                 sess_payload = json.loads(sess_json)
-                created_exp = sess_payload.get("approval_expires_at")
-                if created_exp is not None and approval_ttl_override_expires_at is not None:
-                    eff_exp: float | None = min(float(created_exp), float(approval_ttl_override_expires_at))
+                created_ok, created_exp_val = parse_persisted_expiry(sess_payload.get("approval_expires_at"))
+                override_ok, override_exp_val = parse_persisted_expiry(approval_ttl_override_expires_at)
+                is_malformed_exp = (not created_ok) or (not override_ok)
+                if created_exp_val is not None and override_exp_val is not None:
+                    eff_exp: float | None = min(created_exp_val, override_exp_val)
                 else:
-                    eff_exp = (
-                        float(created_exp)
-                        if created_exp is not None
-                        else (float(approval_ttl_override_expires_at) if approval_ttl_override_expires_at is not None else None)
-                    )
+                    eff_exp = created_exp_val if created_exp_val is not None else override_exp_val
                 is_expired = eff_exp is not None and now > eff_exp
 
-                if allocate_fencing and not is_expired:
+                if allocate_fencing and not is_expired and not is_malformed_exp:
                     eff_scope = self._resolve_fencing_scope(task_id, sess_payload, fencing_scope)
                     conn.execute(
                         "INSERT INTO lg_resource_fences(fencing_scope, highest_generation) VALUES(?, 1) "

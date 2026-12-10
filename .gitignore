@@ -17,6 +17,13 @@ env/
 # Environment variables
 .env
 
+# Runtime SQLite databases
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
 # Data and generated artifacts
 data/raw/*.jsonl
 data/processed/*.jsonl

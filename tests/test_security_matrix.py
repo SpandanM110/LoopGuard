@@ -1617,32 +1617,55 @@ def test_signed_approval_restart_without_secret_fails_closed(tmp_path: Path) -> 
         operator_token="prod-tok",
     )
     assert res_dg.trajectory.termination_reason == "blocked_approval_mismatch"
+    assert res_dg.approval_status == "PENDING_APPROVAL"
     assert any(ev.get("event") == "approval_rejected_missing_hmac_secret" for ev in res_dg.audit_log)
+    assert saver.load_session("dg_signed_1") is not None
     assert len(exec_calls) == 0
     assert saver.get_highest_fencing_generation("acc_dg") == 0
 
-    # 2. Originally unsigned approval still works cleanly on an unsigned runner
-    unsigned_restarted.run(
-        task_id="dg_unsigned_2",
-        task="Purge acc_dg",
-        agent=_Agent(),
-        tool_executor=executor,
-        initial_tool="execute_sensitive_action",
-        initial_args={"target_id": "acc_dg"},
-        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
-        max_budget=4,
-    )
-    res_ok = _mk_runner(None).resume(
-        "dg_unsigned_2",
+    # LG-03: Recover the preserved pending session once the HMAC secret is configured
+    res_recovered = _mk_runner("super-secret-hmac-key").resume(
+        "dg_signed_1",
         True,
         agent=_Agent(),
         tool_executor=executor,
         actor="alice_admin",
         operator_token="prod-tok",
     )
-    assert res_ok.trajectory.completed is True
+    assert res_recovered.trajectory.completed is True
+    assert res_recovered.approval_status == "APPROVED"
     assert len(exec_calls) == 1
     assert saver.get_highest_fencing_generation("acc_dg") == 1
+
+    # 2. Originally unsigned approval still works cleanly on an unsigned runner
+    class _UnsignedAgent:
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "execute_sensitive_action", {"target_id": "acc_dg_unsigned"}
+
+        def apply_recovery(self, action: str, suggested_args: Any = None, suggested_tool: Any = None) -> None:
+            pass
+
+    unsigned_restarted.run(
+        task_id="dg_unsigned_2",
+        task="Purge acc_dg_unsigned",
+        agent=_UnsignedAgent(),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_dg_unsigned"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    res_ok = _mk_runner(None).resume(
+        "dg_unsigned_2",
+        True,
+        agent=_UnsignedAgent(),
+        tool_executor=executor,
+        actor="alice_admin",
+        operator_token="prod-tok",
+    )
+    assert res_ok.trajectory.completed is True
+    assert len(exec_calls) == 2
+    assert saver.get_highest_fencing_generation("acc_dg_unsigned") == 1
 
 
 import pytest as _pytest
@@ -1726,6 +1749,376 @@ def test_approval_ttl_validation_rejects_invalid_values_across_entry_points(
 
     assert len(exec_calls) == 0
     assert saver.get_highest_fencing_generation("acc_ttl_val") == 0
+
+
+@_pytest.mark.parametrize(
+    "bad_persisted_exp",
+    ["not-a-float", "NaN", float("inf"), True, -5.0],
+)
+def test_malformed_persisted_approval_expiry_fails_closed(
+    tmp_path: Path, bad_persisted_exp: Any
+) -> None:
+    """Tampered or corrupted persisted approval_expires_at must fail closed with 0 executions."""
+    import json
+    import sqlite3
+    from loopguard.adapters.durable_checkpoint import SQLiteCheckpointSaver
+
+    db_file = str(tmp_path / "malformed_exp.db")
+    saver = SQLiteCheckpointSaver(db_file)
+    exec_calls: list[str] = []
+
+    class _Agent:
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "execute_sensitive_action", {"target_id": "acc_malformed_exp"}
+
+        def apply_recovery(self, action: str, suggested_args: Any = None, suggested_tool: Any = None) -> None:
+            pass
+
+    def executor(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        exec_calls.append(tool_name)
+        return {"observation": {"ok": True}, "progress_delta": 1.0, "task_completed": True}
+
+    runner = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"execute_sensitive_action"},
+        tool_arg_schemas={"execute_sensitive_action": {"required": ["target_id"], "allowed_keys": ["target_id"]}},
+        authorized_operators={"alice_admin"},
+        operator_token_verifier=lambda actor, tok: actor == "alice_admin" and tok == "prod-tok",
+        production_mode=True,
+        use_human_interrupt=True,
+        approval_ttl_seconds=60.0,
+        durable_db_path=db_file,
+    )
+    paused = runner.run(
+        task_id="malformed_exp_1",
+        task="Purge acc_malformed_exp",
+        agent=_Agent(),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_malformed_exp"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    assert paused.approval_status == "PENDING_APPROVAL"
+
+    conn = sqlite3.connect(db_file)
+    try:
+        row = conn.execute(
+            "SELECT session_json FROM lg_approval_sessions WHERE task_id = ?",
+            ("malformed_exp_1",),
+        ).fetchone()
+        assert row is not None
+        payload = json.loads(row[0])
+        payload["approval_expires_at"] = bad_persisted_exp
+        conn.execute(
+            "UPDATE lg_approval_sessions SET session_json = ? WHERE task_id = ?",
+            (json.dumps(payload), "malformed_exp_1"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    restarted = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"execute_sensitive_action"},
+        tool_arg_schemas={"execute_sensitive_action": {"required": ["target_id"], "allowed_keys": ["target_id"]}},
+        authorized_operators={"alice_admin"},
+        operator_token_verifier=lambda actor, tok: actor == "alice_admin" and tok == "prod-tok",
+        production_mode=True,
+        use_human_interrupt=True,
+        durable_db_path=db_file,
+    )
+    res = restarted.resume(
+        "malformed_exp_1",
+        True,
+        agent=_Agent(),
+        tool_executor=executor,
+        actor="alice_admin",
+        operator_token="prod-tok",
+    )
+    assert res.approval_status == "REJECTED"
+    assert res.trajectory.termination_reason == "blocked_approval_mismatch"
+    assert any(ev.get("event") == "approval_rejected_malformed_expiry" for ev in res.audit_log)
+    assert len(exec_calls) == 0
+    assert saver.get_highest_fencing_generation("acc_malformed_exp") == 0
+
+
+def test_approval_clock_jump_forward_and_backward_behavior(
+    tmp_path: Path, monkeypatch: _pytest.MonkeyPatch
+) -> None:
+    """Forward clock jumps expire approvals fail-closed; backward jumps stay stable under bounded TTL."""
+    from examples.external_service_demo import DownstreamLedgerService
+    from loopguard.adapters.durable_checkpoint import SQLiteCheckpointSaver
+
+    clock = [1_700_000_000.0]
+    monkeypatch.setattr("time.time", lambda: clock[0])
+
+    db_file = str(tmp_path / "clock_jump.db")
+    ledger = DownstreamLedgerService(tmp_path / "clock_ledger.db")
+    saver = SQLiteCheckpointSaver(db_file)
+    exec_calls: list[str] = []
+
+    class _Agent:
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "execute_sensitive_action", {"target_id": "acc_clock"}
+
+        def apply_recovery(self, action: str, suggested_args: Any = None, suggested_tool: Any = None) -> None:
+            pass
+
+    def executor(
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+        fencing_token: int | None = None,
+    ) -> dict[str, Any]:
+        exec_calls.append(tool_name)
+        return ledger.execute(tool_name, args, idempotency_key=idempotency_key, fencing_token=fencing_token)
+
+    def _mk_runner() -> LoopGuardLangGraphRunner:
+        return LoopGuardLangGraphRunner(
+            policy=RuleBasedPolicy(),
+            approved_tools={"execute_sensitive_action"},
+            tool_arg_schemas={"execute_sensitive_action": {"required": ["target_id"], "allowed_keys": ["target_id"]}},
+            authorized_operators={"alice_admin"},
+            operator_token_verifier=lambda actor, tok: actor == "alice_admin" and tok == "prod-tok",
+            production_mode=True,
+            use_human_interrupt=True,
+            approval_ttl_seconds=10.0,
+            approval_hmac_secret="clock-test-hmac-secret-123",
+            durable_db_path=db_file,
+        )
+
+    runner = _mk_runner()
+    # 1. Forward clock jump past approval_expires_at expires without execution or fencing allocation
+    runner.run(
+        task_id="clock_fwd",
+        task="Purge acc_clock",
+        agent=_Agent(),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_clock"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    clock[0] += 11.0
+    res_fwd = _mk_runner().resume(
+        "clock_fwd",
+        True,
+        agent=_Agent(),
+        tool_executor=executor,
+        actor="alice_admin",
+        operator_token="prod-tok",
+    )
+    assert res_fwd.approval_status == "REJECTED"
+    assert res_fwd.trajectory.termination_reason == "blocked_approval_expired"
+    assert len(exec_calls) == 0
+    assert saver.get_highest_fencing_generation("acc_clock") == 0
+
+    # 2. Backward clock jump remains valid & HMAC signature stays consistent without error
+    runner.run(
+        task_id="clock_bwd",
+        task="Purge acc_clock",
+        agent=_Agent(),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_clock"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    clock[0] -= 120.0
+    res_bwd = _mk_runner().resume(
+        "clock_bwd",
+        True,
+        agent=_Agent(),
+        tool_executor=executor,
+        actor="alice_admin",
+        operator_token="prod-tok",
+        approval_ttl_seconds=5.0,
+    )
+    assert res_bwd.trajectory.completed is True
+    assert res_bwd.approval_status == "APPROVED"
+    assert len(exec_calls) == 1
+    assert saver.get_highest_fencing_generation("acc_clock") == 1
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 (AI-05): Non-simulator ProgressEvaluator validation
+# ---------------------------------------------------------------------------
+
+
+def test_progress_evaluator_real_world_non_simulator_edge_cases() -> None:
+    """Validate DeterministicProgressEvaluator on realistic non-simulator API/tool payloads."""
+    from loopguard.monitoring.progress import DeterministicProgressEvaluator
+
+    evaluator = DeterministicProgressEvaluator()
+    state: dict[str, Any] = {"seen_ids": set(), "seen_semantic_keys": set()}
+
+    # 1. Partial progress with mixed record keys (id + doc_id)
+    ev1 = evaluator.evaluate(
+        "Fetch customer invoices",
+        state,
+        {
+            "observation": {
+                "records": [{"id": "inv_101"}, {"doc_id": "inv_102"}],
+                "timestamp": "2026-12-10T10:00:00Z",
+                "request_id": "req-1",
+            },
+            "task_completed": False,
+        },
+    )
+    assert ev1.new_records_count == 2
+    assert ev1.new_information_detected is True
+    assert ev1.state_changed is True
+    assert ev1.goal_completed is False
+    assert ev1.progress_delta == 2.0
+    state["seen_ids"].update(["inv_101", "inv_102"])
+    state["seen_semantic_keys"].add(evaluator._semantic_signature({"records": [{"id": "inv_101"}, {"doc_id": "inv_102"}]}))
+
+    # 2. Overlapping pagination + 1 genuinely new processed item + stub/stale filler filtered out
+    ev2 = evaluator.evaluate(
+        "Fetch customer invoices",
+        state,
+        {
+            "observation": {
+                "records": [{"id": "inv_101"}, {"id": "stub_placeholder"}, {"doc_id": "stale_cache"}],
+                "processed": True,
+                "item_id": "inv_103",
+            },
+            "task_completed": False,
+        },
+    )
+    assert ev2.new_records_count == 1
+    assert ev2.new_information_detected is True
+    assert ev2.progress_delta == 1.0
+    state["seen_ids"].add("inv_103")
+
+    # 3. Volatile metadata churn on unchanged job state must register semantic equivalence (even with noisy delta)
+    poll_obs_1 = {
+        "job_state": "queued",
+        "queue_depth": 4,
+        "timestamp": "2026-12-10T10:00:01Z",
+        "request_id": "req-10",
+        "trace_id": "trace-a",
+        "latency_ms": 18,
+        "attempt": 1,
+    }
+    state["seen_semantic_keys"].add(evaluator._semantic_signature(poll_obs_1))
+    poll_obs_2 = {
+        "job_state": "queued",
+        "queue_depth": 4,
+        "timestamp": "2026-12-10T10:00:09Z",
+        "request_id": "req-11",
+        "trace_id": "trace-b",
+        "latency_ms": 27,
+        "attempt": 2,
+    }
+    ev_sem_dup = evaluator.evaluate(
+        "Poll job",
+        state,
+        {"observation": poll_obs_2, "progress_delta": 0.5, "task_completed": False},
+    )
+    assert ev_sem_dup.semantically_equivalent_to_previous is True
+    assert ev_sem_dup.new_information_detected is False
+    assert ev_sem_dup.progress_delta == 0.0
+
+    # 4. Contradictory error payload (claims task_completed + includes new records alongside an HTTP error) fails safe
+    ev_err = evaluator.evaluate(
+        "Fetch customer invoices",
+        state,
+        {
+            "error": "504 Gateway Timeout",
+            "observation": {"records": [{"id": "inv_999"}]},
+            "progress_delta": 1.0,
+            "task_completed": True,
+        },
+    )
+    assert ev_err.new_records_count == 0
+    assert ev_err.new_information_detected is False
+    assert ev_err.state_changed is False
+    assert ev_err.goal_completed is False
+    assert ev_err.progress_delta == 0.0
+
+
+def test_progress_evaluator_with_generic_runner_non_simulator_trajectory() -> None:
+    """Exercise LoopGuardLangGraphRunner + DeterministicProgressEvaluator on realistic non-simulator APIs."""
+
+    class _CursorAdvancingAgent:
+        def __init__(self) -> None:
+            self.page = 1
+
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            self.page += 1
+            return "fetch_api_page", {"cursor": f"page_{self.page}"}
+
+        def apply_recovery(self, action: str, suggested_args: Any = None, suggested_tool: Any = None) -> None:
+            pass
+
+    def paginated_api(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        cursor = args["cursor"]
+        if cursor == "page_1":
+            return {"observation": {"records": [{"id": "rec_a"}, {"id": "rec_b"}]}, "task_completed": False}
+        return {"observation": {"records": [{"id": "rec_c"}]}, "task_completed": True}
+
+    runner = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"fetch_api_page", "poll_job_status"},
+        tool_risk_levels={"fetch_api_page": "low", "poll_job_status": "low"},
+        tool_arg_schemas={
+            "fetch_api_page": {"required": ["cursor"], "allowed_keys": ["cursor"]},
+            "poll_job_status": {"required": ["job_id"], "allowed_keys": ["job_id"]},
+        },
+        production_mode=False,
+        use_human_interrupt=False,
+    )
+    res_ok = runner.run(
+        task_id="real_api_pagination",
+        task="Paginate real API",
+        agent=_CursorAdvancingAgent(),
+        tool_executor=paginated_api,
+        initial_tool="fetch_api_page",
+        initial_args={"cursor": "page_1"},
+        available_actions=["CONTINUE", "STOP"],
+        max_budget=5,
+    )
+    assert res_ok.trajectory.completed is True
+    assert len(res_ok.outcomes) == 0
+
+    # Stuck polling with volatile metadata only (no state progress)
+    class _StuckPollAgent:
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "poll_job_status", {"job_id": "job_42"}
+
+        def apply_recovery(self, action: str, suggested_args: Any = None, suggested_tool: Any = None) -> None:
+            pass
+
+    poll_counter = [0]
+
+    def stuck_poll_api(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        poll_counter[0] += 1
+        return {
+            "observation": {
+                "status": "pending",
+                "timestamp": f"2026-12-10T10:00:{poll_counter[0]:02d}Z",
+                "request_id": f"req-{poll_counter[0]}",
+                "attempt": poll_counter[0],
+            },
+            "task_completed": False,
+        }
+
+    res_stuck = runner.run(
+        task_id="real_api_stuck_poll",
+        task="Poll stuck job",
+        agent=_StuckPollAgent(),
+        tool_executor=stuck_poll_api,
+        initial_tool="poll_job_status",
+        initial_args={"job_id": "job_42"},
+        available_actions=["CONTINUE", "RETRY_MODIFIED", "STOP"],
+        max_budget=6,
+    )
+    assert res_stuck.trajectory.completed is False
+    assert len(res_stuck.outcomes) >= 1
+    assert all(ev.progress_delta == 0.0 for ev in res_stuck.trajectory.events)
 
 
 

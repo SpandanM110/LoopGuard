@@ -17,7 +17,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from loopguard.adapters.durable_checkpoint import SQLiteCheckpointSaver
+from loopguard.adapters.durable_checkpoint import SQLiteCheckpointSaver, parse_persisted_expiry
 from loopguard.controller.recovery import (
     InMemoryIdempotencyStore,
     SQLiteIdempotencyStore,
@@ -438,10 +438,25 @@ class LoopGuardLangGraphRunner:
                             "termination_reason": "blocked_approval_mismatch",
                             "messages": [{"role": "system", "content": "Missing or empty approved tool metadata"}],
                         }
-                exp = state.get("approval_expires_at")
-                resume_dl = state.get("approval_resume_deadline_at")
+                exp_ok, exp = parse_persisted_expiry(state.get("approval_expires_at"))
+                resume_dl_ok, resume_dl = parse_persisted_expiry(state.get("approval_resume_deadline_at"))
+                if not exp_ok or not resume_dl_ok:
+                    controller.audit_log.append(
+                        {
+                            "event": "approval_rejected_malformed_expiry",
+                            "task_id": task_id,
+                            "tool": tool_name,
+                        }
+                    )
+                    recorder.mark_terminated("blocked_approval_mismatch", completed=False)
+                    return {
+                        "pre_check_route": "stop",
+                        "recovery_action": "STOP",
+                        "termination_reason": "blocked_approval_mismatch",
+                        "messages": [{"role": "system", "content": "Malformed human approval expiry timestamp"}],
+                    }
                 now_ts = time.time()
-                if (exp is not None and now_ts > float(exp)) or (resume_dl is not None and now_ts > float(resume_dl)):
+                if (exp is not None and now_ts > exp) or (resume_dl is not None and now_ts > resume_dl):
                     recorder.mark_terminated("blocked_approval_expired", completed=False)
                     return {
                         "pre_check_route": "stop",
@@ -474,8 +489,23 @@ class LoopGuardLangGraphRunner:
                             "termination_reason": "blocked_approval_mismatch",
                             "messages": [{"role": "system", "content": "Missing persisted approval metadata"}],
                         }
-                    p_exp = p_meta.get("approval_expires_at")
-                    if p_exp is not None and time.time() > float(p_exp):
+                    p_exp_ok, p_exp = parse_persisted_expiry(p_meta.get("approval_expires_at"))
+                    if not p_exp_ok:
+                        controller.audit_log.append(
+                            {
+                                "event": "approval_rejected_malformed_expiry",
+                                "task_id": task_id,
+                                "tool": tool_name,
+                            }
+                        )
+                        recorder.mark_terminated("blocked_approval_mismatch", completed=False)
+                        return {
+                            "pre_check_route": "stop",
+                            "recovery_action": "STOP",
+                            "termination_reason": "blocked_approval_mismatch",
+                            "messages": [{"role": "system", "content": "Malformed persisted approval expiry timestamp"}],
+                        }
+                    if p_exp is not None and time.time() > p_exp:
                         recorder.mark_terminated("blocked_approval_expired", completed=False)
                         return {
                             "pre_check_route": "stop",
@@ -1407,12 +1437,43 @@ class LoopGuardLangGraphRunner:
         controller = session["controller"]
 
         # Reject signed approvals when verification secret is unavailable (prevent downgrade across restart)
+        # LG-03: Preserve the recoverable PENDING_APPROVAL session so an operator with the secret can still resume.
         if persisted is not None and persisted.get("approval_hmac") and self.approval_hmac_secret is None:
             controller.audit_log.append(
                 {
                     "event": "approval_rejected_missing_hmac_secret",
                     "actor": actor,
                     "task_id": task_id,
+                }
+            )
+            failure_trajectory = recorder.trajectory.model_copy(
+                update={"terminated": True, "termination_reason": "blocked_approval_mismatch", "completed": False}
+            )
+            with self._session_lock:
+                session["lease_ref"][0] = None
+                session["lease_ref"][2] = None
+                session["approval_status"] = "PENDING_APPROVAL"
+                if isinstance(self._checkpointer, SQLiteCheckpointSaver):
+                    self._sessions.pop(task_id, None)
+            if isinstance(self._checkpointer, SQLiteCheckpointSaver):
+                self._checkpointer.release_session_claim(task_id, lease_token=lease_token)
+            return GenericRunResult(
+                trajectory=failure_trajectory,
+                outcomes=outcomes,
+                wasted_calls=stats["wasted_calls"],
+                audit_log=list(controller.audit_log),
+                approval_status="PENDING_APPROVAL",
+            )
+
+        # Fail closed on malformed persisted expiry before any clock/expiry comparison
+        created_ok, created_exp = parse_persisted_expiry(session.get("approval_expires_at"))
+        if not created_ok:
+            controller.audit_log.append(
+                {
+                    "event": "approval_rejected_malformed_expiry",
+                    "actor": actor,
+                    "task_id": task_id,
+                    "raw_expires_at": repr(session.get("approval_expires_at")),
                 }
             )
             recorder.mark_terminated("blocked_approval_mismatch", completed=False)
@@ -1431,14 +1492,13 @@ class LoopGuardLangGraphRunner:
             )
 
         # Reject expired approval requests BEFORE accepting the approval decision
-        created_exp = session.get("approval_expires_at")
         override_exp = (time.time() + validated_override_ttl) if validated_override_ttl is not None else None
         if created_exp is not None and override_exp is not None:
-            effective_exp: float | None = min(float(created_exp), override_exp)
+            effective_exp: float | None = min(created_exp, override_exp)
         else:
             effective_exp = created_exp if created_exp is not None else override_exp
 
-        if effective_exp is not None and time.time() > float(effective_exp):
+        if effective_exp is not None and time.time() > effective_exp:
             controller.audit_log.append(
                 {
                     "event": "approval_rejected_expired",
