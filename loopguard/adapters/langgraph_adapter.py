@@ -35,13 +35,18 @@ ApprovalStatus = Literal["NONE", "PENDING_APPROVAL", "APPROVED", "REJECTED"]
 
 
 def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
-    """Return True if tool_executor accepts the named keyword argument."""
+    """Return True if tool_executor accepts the named parameter as a keyword argument."""
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
         return False
     for param in sig.parameters.values():
-        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == name:
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
             return True
     return False
 
@@ -165,7 +170,7 @@ class LoopGuardLangGraphRunner:
         interrupt_enabled: bool,
         lease_ref: list[Any] | None = None,
     ) -> Any:
-        active_lease_ref: list[Any] = lease_ref if lease_ref is not None else [None, 30.0]
+        active_lease_ref: list[Any] = lease_ref if lease_ref is not None else [None, 30.0, None]
 
         def _verify_and_renew_lease() -> bool:
             if active_lease_ref[0] is not None and isinstance(self._checkpointer, SQLiteCheckpointSaver):
@@ -272,7 +277,7 @@ class LoopGuardLangGraphRunner:
             if _accepts_kwarg(tool_executor, "idempotency_key"):
                 exec_kwargs["idempotency_key"] = idem_key
             if _accepts_kwarg(tool_executor, "fencing_token"):
-                exec_kwargs["fencing_token"] = active_lease_ref[0]
+                exec_kwargs["fencing_token"] = active_lease_ref[2]
 
             heartbeat_stop = threading.Event()
             heartbeat_lost = threading.Event()
@@ -311,7 +316,7 @@ class LoopGuardLangGraphRunner:
             finally:
                 heartbeat_stop.set()
                 if heartbeat_thread is not None:
-                    heartbeat_thread.join(timeout=1.0)
+                    heartbeat_thread.join()
 
             if isinstance(raw_res, dict):
                 obs = raw_res.get("observation")
@@ -375,12 +380,21 @@ class LoopGuardLangGraphRunner:
             )
 
             if heartbeat_lost.is_set():
-                recorder.mark_terminated("blocked_stale_lease", completed=False)
+                # Preserve actual external outcome; record lease loss separately without implying cancellation.
+                controller.audit_log.append(
+                    {
+                        "event": "lease_lost_during_execution",
+                        "tool": tool_name,
+                        "fencing_generation": active_lease_ref[2],
+                        "external_error": err,
+                    }
+                )
+                recorder.mark_terminated("lease_lost_after_dispatch", completed=False)
                 return {
                     "tool_call_count": state["tool_call_count"] + 1,
                     "trajectory": [event.model_dump(mode="json")],
                     "completed": False,
-                    "termination_reason": "blocked_stale_lease",
+                    "termination_reason": "lease_lost_after_dispatch",
                     "human_approved": None,
                     "approved_call_fingerprint": None,
                 }
@@ -403,7 +417,10 @@ class LoopGuardLangGraphRunner:
             return {"features": feats.model_dump()}
 
         def policy_node(state: AgentState) -> dict[str, Any]:
-            if state["termination_reason"].startswith("uncertain_") or state["termination_reason"] == "blocked_stale_lease":
+            if state["termination_reason"].startswith("uncertain_") or state["termination_reason"] in {
+                "blocked_stale_lease",
+                "lease_lost_after_dispatch",
+            }:
                 return {
                     "recovery_action": "STOP",
                     "recovery_reason": state["termination_reason"],
@@ -638,7 +655,7 @@ class LoopGuardLangGraphRunner:
         outcomes: list[RecoveryOutcome] = []
         eval_state: dict[str, Any] = {"seen_ids": set(), "seen_semantic_keys": set()}
         stats = {"wasted_calls": 0}
-        lease_ref: list[Any] = [None, 30.0]
+        lease_ref: list[Any] = [None, 30.0, None]
 
         app = self._build_graph(
             task_id=task_id,
@@ -729,6 +746,7 @@ class LoopGuardLangGraphRunner:
         """Resume a paused human-approval execution atomically across processes."""
         persisted: dict[str, Any] | None = None
         lease_token: str | None = None
+        fencing_generation: int | None = None
         if isinstance(self._checkpointer, SQLiteCheckpointSaver):
             claimed = self._checkpointer.claim_session_for_resume(task_id, lease_seconds=lease_seconds)
             if claimed is None:
@@ -739,6 +757,7 @@ class LoopGuardLangGraphRunner:
                     f"Session '{task_id}' is already claimed or no longer awaiting approval"
                 )
             persisted, lease_token = claimed
+            fencing_generation = self._checkpointer.get_fencing_generation(task_id)
 
         with self._session_lock:
             session = self._sessions.get(task_id)
@@ -772,7 +791,7 @@ class LoopGuardLangGraphRunner:
                     "seen_semantic_keys": set(persisted.get("eval_seen_semantic_keys", [])),
                 }
                 stats = {"wasted_calls": persisted["wasted_calls"]}
-                lease_ref_reconstructed: list[Any] = [lease_token, lease_seconds]
+                lease_ref_reconstructed: list[Any] = [lease_token, lease_seconds, fencing_generation]
                 app = self._build_graph(
                     task_id=task_id,
                     agent=agent,
@@ -804,6 +823,7 @@ class LoopGuardLangGraphRunner:
                         )
                 session["lease_ref"][0] = lease_token
                 session["lease_ref"][1] = lease_seconds
+                session["lease_ref"][2] = fencing_generation
                 session["approval_status"] = "RESUMING"
             else:
                 raise KeyError(f"No pending approval session found for task_id='{task_id}'")
@@ -820,6 +840,7 @@ class LoopGuardLangGraphRunner:
         except Exception:
             with self._session_lock:
                 session["lease_ref"][0] = None
+                session["lease_ref"][2] = None
                 session["approval_status"] = "PENDING_APPROVAL"
             if isinstance(self._checkpointer, SQLiteCheckpointSaver):
                 self._checkpointer.release_session_claim(task_id, lease_token=lease_token)
@@ -827,6 +848,7 @@ class LoopGuardLangGraphRunner:
 
         with self._session_lock:
             session["lease_ref"][0] = None
+            session["lease_ref"][2] = None
 
         if "__interrupt__" in output_state:
             with self._session_lock:

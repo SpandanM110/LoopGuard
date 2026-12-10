@@ -667,11 +667,53 @@ def test_single_long_executor_call_heartbeats_lease_and_blocks_takeover(tmp_path
 
 def test_downstream_fencing_token_and_idempotency_reject_stale_worker(tmp_path: Path) -> None:
     db_file = str(tmp_path / "downstream_fence.db")
-    seen_fencing_tokens: list[str | None] = []
-    seen_idem_keys: list[str | None] = []
-    downstream_committed: dict[str, str] = {}
+    saver = SQLiteCheckpointSaver(db_file)
+    saver.save_session("gen_only_1", {"task_id": "gen_only_1"}, status="PENDING_APPROVAL")
+    assert saver.claim_session_for_resume("gen_only_1", lease_seconds=0.1) is not None
+    gen1 = saver.get_fencing_generation("gen_only_1")
+    time.sleep(0.15)
+    assert saver.claim_session_for_resume("gen_only_1", lease_seconds=5.0) is not None
+    gen2 = saver.get_fencing_generation("gen_only_1")
+    assert gen1 == 1
+    assert gen2 == 2
 
-    class _Agent:
+    # Stateful downstream service that rejects stale fencing generations
+    highest_seen_gen = 0
+    accepted_gens: list[int] = []
+    rejected_gens: list[int] = []
+
+    def fenced_executor(
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+        fencing_token: int | None = None,
+    ) -> dict[str, Any]:
+        nonlocal highest_seen_gen
+        assert idempotency_key is not None
+        assert isinstance(fencing_token, int)
+        if fencing_token < highest_seen_gen:
+            rejected_gens.append(fencing_token)
+            return {
+                "observation": {"rejected": "stale_fencing_generation"},
+                "error": f"Rejected stale fencing_token={fencing_token} < {highest_seen_gen}",
+                "progress_delta": 0.0,
+                "task_completed": False,
+                "risk_level": "destructive",
+            }
+        highest_seen_gen = fencing_token
+        accepted_gens.append(fencing_token)
+        return {
+            "observation": {"committed": True, "fencing_token": fencing_token},
+            "progress_delta": 1.0,
+            "task_completed": True,
+            "risk_level": "destructive",
+        }
+
+    class _SlowHumanAgent:
+        def __init__(self, delay_on_human: float = 0.0) -> None:
+            self.delay_on_human = delay_on_human
+
         def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
             return "execute_sensitive_action", {"target_id": "acc_fence"}
 
@@ -681,29 +723,105 @@ def test_downstream_fencing_token_and_idempotency_reject_stale_worker(tmp_path: 
             suggested_args: dict[str, Any] | None = None,
             suggested_tool: str | None = None,
         ) -> None:
+            if action == "ASK_HUMAN" and self.delay_on_human > 0:
+                time.sleep(self.delay_on_human)
+
+    runner_origin = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"execute_sensitive_action"},
+        use_human_interrupt=True,
+        durable_db_path=db_file,
+    )
+    paused = runner_origin.run(
+        task_id="fence_task_1",
+        task="Fenced destructive operation",
+        agent=_SlowHumanAgent(),
+        tool_executor=fenced_executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_fence"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    assert paused.approval_status == "PENDING_APPROVAL"
+
+    from concurrent.futures import Future
+
+    worker_a = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"execute_sensitive_action"},
+        use_human_interrupt=True,
+        durable_db_path=db_file,
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_a: Future[Any] = pool.submit(
+            worker_a.resume,
+            "fence_task_1",
+            approved=True,
+            agent=_SlowHumanAgent(delay_on_human=0.25),
+            tool_executor=fenced_executor,
+            lease_seconds=0.05,
+        )
+        time.sleep(0.1)
+        worker_b = LoopGuardLangGraphRunner(
+            policy=RuleBasedPolicy(),
+            approved_tools={"execute_sensitive_action"},
+            use_human_interrupt=True,
+            durable_db_path=db_file,
+        )
+        res_b = worker_b.resume(
+            "fence_task_1",
+            approved=True,
+            agent=_SlowHumanAgent(delay_on_human=0.0),
+            tool_executor=fenced_executor,
+            lease_seconds=5.0,
+        )
+        res_a = fut_a.result()
+
+    assert res_a.trajectory.termination_reason == "blocked_stale_lease"
+    assert res_b.trajectory.completed is True
+    assert accepted_gens == [2]
+
+    # Even if stale Worker A's generation-1 call arrives late at the downstream service, it is rejected.
+    stale_res = fenced_executor(
+        "execute_sensitive_action",
+        {"target_id": "acc_fence"},
+        idempotency_key="late_key",
+        fencing_token=1,
+    )
+    assert stale_res["error"] is not None
+    assert rejected_gens == [1]
+
+
+def test_positional_only_executor_args_and_heartbeat_shutdown_under_contention(tmp_path: Path) -> None:
+    import threading
+
+    db_file = str(tmp_path / "pos_only_and_contention.db")
+    calls: list[tuple[str, str | None]] = []
+
+    class _Agent:
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "execute_sensitive_action", {"target_id": "acc_pos"}
+
+        def apply_recovery(
+            self,
+            action: str,
+            suggested_args: dict[str, Any] | None = None,
+            suggested_tool: str | None = None,
+        ) -> None:
             pass
 
-    def fenced_executor(
-        tool_name: str,
-        args: dict[str, Any],
-        *,
-        idempotency_key: str | None = None,
-        fencing_token: str | None = None,
-    ) -> dict[str, Any]:
-        seen_fencing_tokens.append(fencing_token)
-        seen_idem_keys.append(idempotency_key)
-        assert idempotency_key is not None
-        assert fencing_token is not None
-        if idempotency_key in downstream_committed:
-            return {
-                "observation": {"deduped": True},
-                "progress_delta": 1.0,
-                "task_completed": True,
-                "risk_level": "destructive",
-            }
-        downstream_committed[idempotency_key] = fencing_token
+    def pos_only_executor(tool_name: str, args: dict[str, Any], fencing_token: Any = None, /) -> dict[str, Any]:
+        # Hold a brief SQLite write lock from another connection to test heartbeat shutdown under contention
+        conn = sqlite3.connect(db_file, timeout=15.0)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            time.sleep(0.15)
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+        calls.append((tool_name, fencing_token))
         return {
-            "observation": {"committed": True, "fencing_token": fencing_token},
+            "observation": {"done": True},
             "progress_delta": 1.0,
             "task_completed": True,
             "risk_level": "destructive",
@@ -716,22 +834,18 @@ def test_downstream_fencing_token_and_idempotency_reject_stale_worker(tmp_path: 
         durable_db_path=db_file,
     )
     paused = runner.run(
-        task_id="fence_task_1",
-        task="Fenced destructive operation",
+        task_id="pos_task_1",
+        task="Positional only executor test",
         agent=_Agent(),
-        tool_executor=fenced_executor,
+        tool_executor=pos_only_executor,
         initial_tool="execute_sensitive_action",
-        initial_args={"target_id": "acc_fence"},
+        initial_args={"target_id": "acc_pos"},
         available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
         max_budget=4,
     )
     assert paused.approval_status == "PENDING_APPROVAL"
 
-    res = runner.resume("fence_task_1", approved=True, lease_seconds=5.0)
+    res = runner.resume("pos_task_1", approved=True, lease_seconds=0.3)
     assert res.trajectory.completed is True
-    assert res.approval_status == "APPROVED"
-    assert len(seen_fencing_tokens) == 1
-    assert seen_fencing_tokens[0] is not None
-    assert len(seen_idem_keys) == 1
-    assert seen_idem_keys[0] is not None
-    assert len(downstream_committed) == 1
+    assert calls == [("execute_sensitive_action", None)]
+    assert not any(t.name == "loopguard-lease-pos_task_1" and t.is_alive() for t in threading.enumerate())

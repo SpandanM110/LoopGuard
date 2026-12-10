@@ -65,6 +65,7 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                     status TEXT NOT NULL,
                     lease_token TEXT,
                     lease_expires_at REAL,
+                    fencing_generation INTEGER NOT NULL DEFAULT 0,
                     session_json TEXT NOT NULL
                 )
                 """
@@ -77,6 +78,10 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                 conn.execute("ALTER TABLE lg_approval_sessions ADD COLUMN lease_token TEXT")
             if "lease_expires_at" not in existing_cols:
                 conn.execute("ALTER TABLE lg_approval_sessions ADD COLUMN lease_expires_at REAL")
+            if "fencing_generation" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE lg_approval_sessions ADD COLUMN fencing_generation INTEGER NOT NULL DEFAULT 0"
+                )
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.db_path, isolation_level=None, timeout=15.0)
@@ -345,7 +350,8 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                     conn.execute("ROLLBACK")
                     return None
                 cur = conn.execute(
-                    "UPDATE lg_approval_sessions SET status = 'RESUMING', lease_token = ?, lease_expires_at = ? "
+                    "UPDATE lg_approval_sessions SET status = 'RESUMING', lease_token = ?, "
+                    "lease_expires_at = ?, fencing_generation = COALESCE(fencing_generation, 0) + 1 "
                     "WHERE task_id = ? AND ((status = 'PENDING_APPROVAL') OR (status = 'RESUMING' AND lease_expires_at < ?))",
                     (lease_token, expires_at, task_id, now),
                 )
@@ -357,6 +363,19 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+            finally:
+                conn.close()
+
+    def get_fencing_generation(self, task_id: str) -> int | None:
+        """Return the current monotonically increasing fencing generation for task_id."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT fencing_generation FROM lg_approval_sessions WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                return int(row[0]) if row is not None and row[0] is not None else None
             finally:
                 conn.close()
 
