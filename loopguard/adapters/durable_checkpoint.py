@@ -82,6 +82,17 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                 conn.execute(
                     "ALTER TABLE lg_approval_sessions ADD COLUMN fencing_generation INTEGER NOT NULL DEFAULT 0"
                 )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS lg_kill_switch (
+                    scope TEXT PRIMARY KEY,
+                    active INTEGER NOT NULL,
+                    reason TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    activated_at REAL NOT NULL
+                )
+                """
+            )
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.db_path, isolation_level=None, timeout=15.0)
@@ -325,8 +336,8 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
 
     def claim_session_for_resume(
         self, task_id: str, lease_seconds: float = 30.0
-    ) -> tuple[dict[str, Any], str] | None:
-        """Atomically claim PENDING_APPROVAL (or expired RESUMING) with a fencing lease_token."""
+    ) -> tuple[dict[str, Any], str, int] | None:
+        """Atomically claim PENDING_APPROVAL (or expired RESUMING) and return (payload, lease_token, fencing_generation)."""
         self._validate_lease_seconds(lease_seconds)
         now = time.time()
         lease_token = uuid.uuid4().hex
@@ -336,33 +347,95 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
-                    "SELECT status, lease_expires_at, session_json FROM lg_approval_sessions WHERE task_id = ?",
+                    "SELECT status, lease_expires_at, fencing_generation, session_json "
+                    "FROM lg_approval_sessions WHERE task_id = ?",
                     (task_id,),
                 ).fetchone()
                 if row is None:
                     conn.execute("ROLLBACK")
                     return None
-                status, cur_exp, sess_json = row
+                status, cur_exp, cur_gen, sess_json = row
                 can_claim = (status == "PENDING_APPROVAL") or (
                     status == "RESUMING" and cur_exp is not None and float(cur_exp) < now
                 )
                 if not can_claim:
                     conn.execute("ROLLBACK")
                     return None
+                new_gen = int(cur_gen or 0) + 1
                 cur = conn.execute(
                     "UPDATE lg_approval_sessions SET status = 'RESUMING', lease_token = ?, "
-                    "lease_expires_at = ?, fencing_generation = COALESCE(fencing_generation, 0) + 1 "
+                    "lease_expires_at = ?, fencing_generation = ? "
                     "WHERE task_id = ? AND ((status = 'PENDING_APPROVAL') OR (status = 'RESUMING' AND lease_expires_at < ?))",
-                    (lease_token, expires_at, task_id, now),
+                    (lease_token, expires_at, new_gen, task_id, now),
                 )
                 if cur.rowcount == 0:
                     conn.execute("ROLLBACK")
                     return None
                 conn.execute("COMMIT")
-                return json.loads(sess_json), lease_token
+                return json.loads(sess_json), lease_token, new_gen
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+            finally:
+                conn.close()
+
+    def activate_kill_switch(
+        self, reason: str, actor: str = "operator", scope: str = "global"
+    ) -> dict[str, Any]:
+        """Persist an operator kill switch independently of any agent or policy."""
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "INSERT INTO lg_kill_switch(scope, active, reason, actor, activated_at) "
+                    "VALUES(?, 1, ?, ?, ?) "
+                    "ON CONFLICT(scope) DO UPDATE SET active = 1, reason = excluded.reason, "
+                    "actor = excluded.actor, activated_at = excluded.activated_at",
+                    (scope, reason, actor, now),
+                )
+                conn.execute("COMMIT")
+                return {"scope": scope, "active": True, "reason": reason, "actor": actor, "activated_at": now}
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def deactivate_kill_switch(self, scope: str = "global") -> None:
+        """Clear an operator kill switch."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DELETE FROM lg_kill_switch WHERE scope = ?", (scope,))
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def get_kill_switch(self, scope: str = "global") -> dict[str, Any] | None:
+        """Return active kill switch metadata for scope, or None."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT scope, active, reason, actor, activated_at FROM lg_kill_switch "
+                    "WHERE scope = ? AND active = 1",
+                    (scope,),
+                ).fetchone()
+                if row is None:
+                    return None
+                return {
+                    "scope": row[0],
+                    "active": bool(row[1]),
+                    "reason": row[2],
+                    "actor": row[3],
+                    "activated_at": float(row[4]),
+                }
             finally:
                 conn.close()
 

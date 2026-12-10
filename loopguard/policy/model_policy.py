@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
 import joblib
 
 from loopguard.policy.interface import RecoveryPolicy
+from loopguard.policy.rule_policy import RuleBasedPolicy
 from loopguard.schemas import (
     ProgressFeatures,
     RecoveryAction,
@@ -44,7 +46,12 @@ def build_feature_row(task: str, features: ProgressFeatures) -> dict[str, Any]:
 class LearnedModelPolicy(RecoveryPolicy):
     """Runtime inference wrapper for the trained LoopGuard recovery-policy model."""
 
-    def __init__(self, model_path: str | Path = DEFAULT_MODEL_PATH) -> None:
+    def __init__(
+        self,
+        model_path: str | Path = DEFAULT_MODEL_PATH,
+        confidence_threshold: float = 0.55,
+        fallback_policy: RecoveryPolicy | None = None,
+    ) -> None:
         self.model_path = Path(model_path)
         if not self.model_path.exists():
             raise FileNotFoundError(
@@ -52,6 +59,16 @@ class LearnedModelPolicy(RecoveryPolicy):
                 "Run `python -m training.train` first."
             )
         self.pipeline = joblib.load(self.model_path)
+        self.confidence_threshold = confidence_threshold
+        self.fallback_policy: RecoveryPolicy = fallback_policy or RuleBasedPolicy()
+        self.model_version = "1.2.0"
+        meta_path = self.model_path.parent / "model_metadata.json"
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                self.model_version = str(meta.get("model_version", self.model_version))
+            except Exception:
+                pass
 
     def decide(
         self,
@@ -79,8 +96,29 @@ class LearnedModelPolicy(RecoveryPolicy):
                 break
 
         recent_steps = [ev.step for ev in trajectory.events[-2:]] if trajectory.events else []
+        constraints = ["available_actions", f"confidence>={self.confidence_threshold:.2f}"]
+        if chosen_conf < self.confidence_threshold:
+            fb = self.fallback_policy.decide(
+                task=task,
+                trajectory=trajectory,
+                features=features,
+                available_actions=available_actions,
+            )
+            return RecoveryDecision(
+                action=fb.action,
+                confidence=fb.confidence,
+                reason=f"OOD/low-confidence fallback ({chosen_conf:.2f} < {self.confidence_threshold:.2f}): {fb.reason}",
+                evidence_steps=recent_steps or fb.evidence_steps,
+                suggested_arguments=fb.suggested_arguments,
+                suggested_tool=fb.suggested_tool,
+                policy_name="learned_model_policy",
+                policy_version=self.model_version,
+                fallback_used=True,
+                constraints_checked=constraints + ["ood_rule_fallback"],
+            )
+
         reason = (
-            f"Learned policy selected {chosen_action} "
+            f"Learned policy v{self.model_version} selected {chosen_action} "
             f"(confidence={chosen_conf:.2f}, steps_since_progress={features.steps_since_progress}, "
             f"repeated={features.repeated_action_count}, errors={features.consecutive_errors})."
         )
@@ -90,4 +128,7 @@ class LearnedModelPolicy(RecoveryPolicy):
             reason=reason,
             evidence_steps=recent_steps,
             policy_name="learned_model_policy",
+            policy_version=self.model_version,
+            fallback_used=False,
+            constraints_checked=constraints,
         )

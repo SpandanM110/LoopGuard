@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import operator
 import threading
+import time
 from typing import Annotated, Any, Callable, Literal, TypedDict
 
 from langgraph.checkpoint.memory import MemorySaver
@@ -32,6 +33,15 @@ from loopguard.schemas import (
 )
 
 ApprovalStatus = Literal["NONE", "PENDING_APPROVAL", "APPROVED", "REJECTED"]
+
+
+def _extract_target(args: dict[str, Any]) -> str | None:
+    """Extract a canonical target identifier from tool arguments if present."""
+    for key in ("target_id", "target", "account_id", "record_id", "item_id", "resource_id"):
+        val = args.get(key)
+        if val is not None and str(val) != "":
+            return str(val)
+    return None
 
 
 def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
@@ -97,6 +107,9 @@ class AgentState(TypedDict):
     human_approved: bool | None
     approval_status: ApprovalStatus
     approved_call_fingerprint: str | None
+    approved_target: str | None
+    approval_actor: str | None
+    approval_expires_at: float | None
     idempotency_key: str | None
     pre_check_route: str
 
@@ -156,6 +169,46 @@ class LoopGuardLangGraphRunner:
         )
         self._sessions: dict[str, dict[str, Any]] = {}
         self._session_lock = threading.Lock()
+        self._kill_switches: dict[str, dict[str, Any]] = {}
+
+    def activate_kill_switch(
+        self, reason: str, actor: str = "operator", scope: str = "global"
+    ) -> dict[str, Any]:
+        """Halt agent execution independently of agent/policy control."""
+        if isinstance(self._checkpointer, SQLiteCheckpointSaver):
+            info = self._checkpointer.activate_kill_switch(reason=reason, actor=actor, scope=scope)
+        else:
+            info = {
+                "scope": scope,
+                "active": True,
+                "reason": reason,
+                "actor": actor,
+                "activated_at": time.time(),
+            }
+        with self._session_lock:
+            self._kill_switches[scope] = info
+        return info
+
+    def deactivate_kill_switch(self, scope: str = "global") -> None:
+        """Clear an operator kill switch."""
+        if isinstance(self._checkpointer, SQLiteCheckpointSaver):
+            self._checkpointer.deactivate_kill_switch(scope=scope)
+        with self._session_lock:
+            self._kill_switches.pop(scope, None)
+
+    def get_active_kill_switch(self, task_id: str | None = None) -> dict[str, Any] | None:
+        """Return active kill switch metadata for global or task scope, if any."""
+        scopes = ("global", f"task:{task_id}") if task_id else ("global",)
+        if isinstance(self._checkpointer, SQLiteCheckpointSaver):
+            for sc in scopes:
+                info = self._checkpointer.get_kill_switch(sc)
+                if info is not None:
+                    return info
+        with self._session_lock:
+            for sc in scopes:
+                if sc in self._kill_switches:
+                    return dict(self._kill_switches[sc])
+        return None
 
     def _build_graph(
         self,
@@ -195,6 +248,27 @@ class LoopGuardLangGraphRunner:
             args = dict(state["current_args"])
             pre_risk = controller.get_tool_risk(tool_name)
             fp = SafetyController._call_fingerprint(tool_name, args)
+            target = _extract_target(args)
+
+            # -1. Operator kill switch (independent of agent or policy)
+            ks = self.get_active_kill_switch(task_id)
+            if ks is not None:
+                controller.audit_log.append(
+                    {
+                        "event": "operator_kill_switch_triggered",
+                        "reason": ks["reason"],
+                        "actor": ks["actor"],
+                        "activated_at": ks["activated_at"],
+                        "blocked_tool": tool_name,
+                    }
+                )
+                recorder.mark_terminated("killed_by_operator", completed=False)
+                return {
+                    "pre_check_route": "stop",
+                    "recovery_action": "STOP",
+                    "termination_reason": "killed_by_operator",
+                    "messages": [{"role": "system", "content": f"Operator kill switch active: {ks['reason']}"}],
+                }
 
             # 0. Verify & renew lease ownership at execution boundary when resuming a durable session
             if not _verify_and_renew_lease():
@@ -216,15 +290,26 @@ class LoopGuardLangGraphRunner:
                     "messages": [{"role": "system", "content": f"Blocked unauthorized tool: {tool_name}"}],
                 }
 
-            # 2. Verify approval integrity if already human-approved
+            # 2. Verify approval binding (tool, normalized args, target, actor, expiry)
             if state.get("human_approved") and state.get("approved_call_fingerprint") is not None:
-                if fp != state.get("approved_call_fingerprint"):
+                exp = state.get("approval_expires_at")
+                if exp is not None and time.time() > float(exp):
+                    recorder.mark_terminated("blocked_approval_expired", completed=False)
+                    return {
+                        "pre_check_route": "stop",
+                        "recovery_action": "STOP",
+                        "termination_reason": "blocked_approval_expired",
+                        "messages": [{"role": "system", "content": "Human approval expired"}],
+                    }
+                if fp != state.get("approved_call_fingerprint") or (
+                    state.get("approved_target") is not None and target != state.get("approved_target")
+                ):
                     recorder.mark_terminated("blocked_approval_mismatch", completed=False)
                     return {
                         "pre_check_route": "stop",
                         "recovery_action": "STOP",
                         "termination_reason": "blocked_approval_mismatch",
-                        "messages": [{"role": "system", "content": "Approved arguments mismatch"}],
+                        "messages": [{"role": "system", "content": "Approved action/target/arguments mismatch"}],
                     }
 
             # 3. Intercept destructive operations BEFORE calling tool_executor
@@ -233,6 +318,7 @@ class LoopGuardLangGraphRunner:
                     "pre_check_route": "ask_human",
                     "recovery_action": "ASK_HUMAN",
                     "approved_call_fingerprint": fp,
+                    "approved_target": target,
                 }
 
             # 4. Atomic idempotency reservation BEFORE calling tool_executor
@@ -258,6 +344,32 @@ class LoopGuardLangGraphRunner:
             args = dict(state["current_args"])
             pre_risk = controller.get_tool_risk(tool_name)
             idem_key = state.get("idempotency_key") or controller.get_idempotency_key(tool_name, args)
+
+            ks = self.get_active_kill_switch(task_id)
+            if ks is not None:
+                controller.complete_tool_execution(
+                    tool_name, args, pre_risk, error="Operator kill switch active", uncertain=False
+                )
+                controller.audit_log.append(
+                    {
+                        "event": "operator_kill_switch_triggered",
+                        "reason": ks["reason"],
+                        "actor": ks["actor"],
+                        "activated_at": ks["activated_at"],
+                        "blocked_tool": tool_name,
+                    }
+                )
+                recorder.mark_terminated("killed_by_operator", completed=False)
+                return {
+                    "completed": False,
+                    "recovery_action": "STOP",
+                    "termination_reason": "killed_by_operator",
+                    "human_approved": None,
+                    "approved_call_fingerprint": None,
+                    "approved_target": None,
+                    "approval_actor": None,
+                    "approval_expires_at": None,
+                }
 
             # Narrow pre-dispatch window; note true atomic external fencing requires downstream enforcement.
             if not _verify_and_renew_lease():
@@ -406,6 +518,9 @@ class LoopGuardLangGraphRunner:
                 "termination_reason": "task_completed" if event.task_completed else state["termination_reason"],
                 "human_approved": None,
                 "approved_call_fingerprint": None,
+                "approved_target": None,
+                "approval_actor": None,
+                "approval_expires_at": None,
             }
 
         def features_node(state: AgentState) -> dict[str, Any]:
@@ -417,9 +532,20 @@ class LoopGuardLangGraphRunner:
             return {"features": feats.model_dump()}
 
         def policy_node(state: AgentState) -> dict[str, Any]:
+            if self.get_active_kill_switch(task_id) is not None:
+                recorder.mark_terminated("killed_by_operator", completed=False)
+                return {
+                    "recovery_action": "STOP",
+                    "recovery_reason": "Operator kill switch active",
+                    "recovery_confidence": 1.0,
+                    "suggested_arguments": None,
+                    "suggested_tool": None,
+                    "termination_reason": "killed_by_operator",
+                }
             if state["termination_reason"].startswith("uncertain_") or state["termination_reason"] in {
                 "blocked_stale_lease",
                 "lease_lost_after_dispatch",
+                "killed_by_operator",
             }:
                 return {
                     "recovery_action": "STOP",
@@ -530,21 +656,55 @@ class LoopGuardLangGraphRunner:
             return {}
 
         def ask_human_node(state: AgentState) -> dict[str, Any]:
+            actor: str | None = None
+            expires_at: float | None = None
             if interrupt_enabled:
-                approved = bool(
-                    interrupt({"task": state["task"], "tool": state["current_tool"], "args": state["current_args"]})
+                raw_reply = interrupt(
+                    {
+                        "task": state["task"],
+                        "tool": state["current_tool"],
+                        "args": state["current_args"],
+                        "target": _extract_target(state["current_args"]),
+                        "fingerprint": state.get("approved_call_fingerprint"),
+                    }
                 )
+                if isinstance(raw_reply, dict):
+                    approved = bool(raw_reply.get("approved", False))
+                    actor = raw_reply.get("actor")
+                    expires_at = raw_reply.get("expires_at")
+                else:
+                    approved = bool(raw_reply)
             else:
                 approved = True
+                actor = "simulation_auto"
+
+            controller.audit_log.append(
+                {
+                    "event": "human_approval_decision",
+                    "approved": approved,
+                    "actor": actor,
+                    "tool": state["current_tool"],
+                    "target": _extract_target(state["current_args"]),
+                    "fingerprint": state.get("approved_call_fingerprint"),
+                    "expires_at": expires_at,
+                }
+            )
 
             if approved:
                 agent.apply_recovery("ASK_HUMAN")
-                return {"human_approved": True, "approval_status": "APPROVED"}
+                return {
+                    "human_approved": True,
+                    "approval_status": "APPROVED",
+                    "approval_actor": actor,
+                    "approval_expires_at": expires_at,
+                }
 
             recorder.mark_terminated("human_rejected", completed=False)
             return {
                 "human_approved": False,
                 "approval_status": "REJECTED",
+                "approval_actor": actor,
+                "approval_expires_at": expires_at,
                 "termination_reason": "human_rejected",
                 "recovery_action": "STOP",
             }
@@ -693,6 +853,9 @@ class LoopGuardLangGraphRunner:
             "human_approved": None,
             "approval_status": "NONE",
             "approved_call_fingerprint": None,
+            "approved_target": None,
+            "approval_actor": None,
+            "approval_expires_at": None,
             "idempotency_key": None,
             "pre_check_route": "execute_tool",
         }
@@ -742,6 +905,8 @@ class LoopGuardLangGraphRunner:
         agent: Any = None,
         tool_executor: Callable[[str, dict[str, Any]], Any] | None = None,
         lease_seconds: float = 30.0,
+        actor: str = "operator",
+        approval_ttl_seconds: float | None = 300.0,
     ) -> GenericRunResult:
         """Resume a paused human-approval execution atomically across processes."""
         persisted: dict[str, Any] | None = None
@@ -756,8 +921,7 @@ class LoopGuardLangGraphRunner:
                 raise RuntimeError(
                     f"Session '{task_id}' is already claimed or no longer awaiting approval"
                 )
-            persisted, lease_token = claimed
-            fencing_generation = self._checkpointer.get_fencing_generation(task_id)
+            persisted, lease_token, fencing_generation = claimed
 
         with self._session_lock:
             session = self._sessions.get(task_id)
@@ -835,8 +999,13 @@ class LoopGuardLangGraphRunner:
         stats = session["stats"]
         controller = session["controller"]
 
+        resume_payload = {
+            "approved": bool(approved),
+            "actor": actor,
+            "expires_at": (time.time() + approval_ttl_seconds) if approval_ttl_seconds is not None else None,
+        }
         try:
-            output_state = app.invoke(Command(resume=approved), config=config)
+            output_state = app.invoke(Command(resume=resume_payload), config=config)
         except Exception:
             with self._session_lock:
                 session["lease_ref"][0] = None

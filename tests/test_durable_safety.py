@@ -330,7 +330,8 @@ def test_abandoned_resuming_lease_expires_and_fences_stale_worker(tmp_path: Path
 
     claim1 = saver.claim_session_for_resume("lease_task_1", lease_seconds=0.2)
     assert claim1 is not None
-    _, token1 = claim1
+    _, token1, gen1 = claim1
+    assert gen1 == 1
 
     # While lease is active, a second worker cannot claim
     assert saver.claim_session_for_resume("lease_task_1", lease_seconds=30.0) is None
@@ -339,8 +340,9 @@ def test_abandoned_resuming_lease_expires_and_fences_stale_worker(tmp_path: Path
     time.sleep(0.25)
     claim2 = saver.claim_session_for_resume("lease_task_1", lease_seconds=30.0)
     assert claim2 is not None
-    _, token2 = claim2
+    _, token2, gen2 = claim2
     assert token2 != token1
+    assert gen2 == 2
 
     # Stale worker 1's fenced release/delete cannot touch worker 2's active claim
     assert saver.release_session_claim("lease_task_1", lease_token=token1) is False
@@ -397,8 +399,9 @@ def test_sqlite_schema_migration_upgrades_legacy_approval_table(tmp_path: Path) 
     saver = SQLiteCheckpointSaver(db_file)
     claimed = saver.claim_session_for_resume("legacy_task_1", lease_seconds=10.0)
     assert claimed is not None
-    payload, lease_token = claimed
+    payload, lease_token, gen = claimed
     assert payload["task_id"] == "legacy_task_1"
+    assert gen == 1
     assert saver.verify_lease("legacy_task_1", lease_token)
 
     with pytest.raises(RuntimeError, match="RESUMING"):
@@ -419,7 +422,8 @@ def test_lease_seconds_validation_and_renewal(tmp_path: Path) -> None:
 
     claimed = saver.claim_session_for_resume("lease_task", lease_seconds=0.15)
     assert claimed is not None
-    _, token = claimed
+    _, token, gen = claimed
+    assert gen == 1
     assert saver.renew_lease("lease_task", token, lease_seconds=5.0)
     time.sleep(0.2)
     assert saver.verify_lease("lease_task", token)
@@ -540,7 +544,7 @@ def test_long_running_resume_renews_lease_and_prevents_takeover(tmp_path: Path) 
 
     def executor(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         exec_calls.append(tool_name)
-        time.sleep(0.14)
+        time.sleep(0.25)
         if tool_name == "execute_sensitive_action":
             return {
                 "observation": {"ok": True},
@@ -578,7 +582,7 @@ def test_long_running_resume_renews_lease_and_prevents_takeover(tmp_path: Path) 
 
     def _compete() -> None:
         saver = SQLiteCheckpointSaver(db_file)
-        for delay in (0.18, 0.14):
+        for delay in (0.30, 0.25):
             time.sleep(delay)
             competitor_claims.append(saver.claim_session_for_resume("long_renew_1", lease_seconds=5.0))
 
@@ -587,7 +591,7 @@ def test_long_running_resume_renews_lease_and_prevents_takeover(tmp_path: Path) 
         res = runner.resume(
             "long_renew_1",
             approved=True,
-            lease_seconds=0.25,
+            lease_seconds=0.50,
         )
         comp_fut.result()
 
@@ -849,3 +853,240 @@ def test_positional_only_executor_args_and_heartbeat_shutdown_under_contention(t
     assert res.trajectory.completed is True
     assert calls == [("execute_sensitive_action", None)]
     assert not any(t.name == "loopguard-lease-pos_task_1" and t.is_alive() for t in threading.enumerate())
+
+
+def test_concurrent_delayed_worker_a_rejected_at_downstream_boundary(tmp_path: Path) -> None:
+    """Realistic concurrent test: Worker A (gen 1) starts delayed op, lease expires, Worker B (gen 2) commits, delayed A is rejected."""
+    import threading
+
+    db_file = str(tmp_path / "delayed_boundary.db")
+    saver = SQLiteCheckpointSaver(db_file)
+    saver.save_session("delayed_1", {"task_id": "delayed_1"}, status="PENDING_APPROVAL")
+
+    highest_gen = 0
+    lock = threading.Lock()
+    results: dict[str, str] = {}
+
+    def downstream_commit(worker: str, gen: int) -> str:
+        nonlocal highest_gen
+        with lock:
+            if gen < highest_gen:
+                return f"rejected:{gen}<{highest_gen}"
+            highest_gen = gen
+            return f"accepted:{gen}"
+
+    claim_a = saver.claim_session_for_resume("delayed_1", lease_seconds=0.1)
+    assert claim_a is not None
+    _, _, gen_a = claim_a
+    assert gen_a == 1
+
+    # Worker A starts its request, stalls in transit while lease expires
+    time.sleep(0.15)
+    claim_b = saver.claim_session_for_resume("delayed_1", lease_seconds=5.0)
+    assert claim_b is not None
+    _, _, gen_b = claim_b
+    assert gen_b == 2
+
+    def run_b() -> None:
+        results["b"] = downstream_commit("B", gen_b)
+
+    def run_a_delayed() -> None:
+        time.sleep(0.05)
+        results["a"] = downstream_commit("A", gen_a)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fb = pool.submit(run_b)
+        fa = pool.submit(run_a_delayed)
+        fb.result()
+        fa.result()
+
+    assert results["b"] == "accepted:2"
+    assert results["a"] == "rejected:1<2"
+
+
+def test_complete_idempotency_matrix_across_workers_ops_crashes_and_reconcile(tmp_path: Path) -> None:
+    db_file = str(tmp_path / "idem_matrix.db")
+    store_a = SQLiteIdempotencyStore(db_file)
+    store_b = SQLiteIdempotencyStore(db_file)
+
+    fp_op1 = SafetyController._call_fingerprint("charge_card", {"amount": 50, "op_id": "1"})
+    fp_op2 = SafetyController._call_fingerprint("charge_card", {"amount": 50, "op_id": "2"})
+
+    # 1. Same op, same key across different workers -> only worker A reserves
+    assert store_a.reserve(fp_op1) is True
+    assert store_b.reserve(fp_op1) is False
+
+    # 2. Same task, different operations -> independent key reserves
+    assert store_a.reserve(fp_op2) is True
+
+    # 3. Process restart while IN_FLIGHT -> new store instance still sees IN_FLIGHT and blocks duplicate
+    store_restarted = SQLiteIdempotencyStore(db_file)
+    assert store_restarted.get_state(fp_op1) == "IN_FLIGHT"
+    assert store_restarted.reserve(fp_op1) is False
+
+    # 4. Timeout after external side effect -> IN_DOUBT blocks retry until explicitly reconciled
+    assert store_restarted.complete(fp_op1, succeeded=False, uncertain=True) is True
+    assert store_restarted.get_state(fp_op1) == "IN_DOUBT"
+    assert store_restarted.reserve(fp_op1) is False
+
+    # 5. Reconcile IN_DOUBT -> FAILED allows controlled retry; SUCCEEDED stays permanently blocked
+    assert store_restarted.reconcile(fp_op1, succeeded=False) is True
+    assert store_restarted.reserve(fp_op1) is True
+    assert store_restarted.complete(fp_op1, succeeded=True, uncertain=False) is True
+    assert store_restarted.reserve(fp_op1) is False
+
+
+def test_approval_bound_to_exact_action_target_and_expiry(tmp_path: Path) -> None:
+    db_file = str(tmp_path / "approval_bind.db")
+    exec_calls: list[dict[str, Any]] = []
+
+    class _TamperingAgent:
+        def __init__(self, tamper_target: bool = False) -> None:
+            self.tamper_target = tamper_target
+            self.approved = False
+
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            if self.approved and self.tamper_target:
+                return "execute_sensitive_action", {"target_id": "acc_WRONG"}
+            return "execute_sensitive_action", {"target_id": "acc_ORIG"}
+
+        def apply_recovery(
+            self,
+            action: str,
+            suggested_args: dict[str, Any] | None = None,
+            suggested_tool: str | None = None,
+        ) -> None:
+            if action == "ASK_HUMAN":
+                self.approved = True
+
+    def executor(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        exec_calls.append(dict(args))
+        return {"observation": {"ok": True}, "progress_delta": 1.0, "task_completed": True, "risk_level": "destructive"}
+
+    runner = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"execute_sensitive_action"},
+        use_human_interrupt=True,
+        durable_db_path=db_file,
+    )
+
+    # Case 1: Expired approval is rejected before execution
+    paused1 = runner.run(
+        task_id="bind_exp_1",
+        task="Delete acc_ORIG",
+        agent=_TamperingAgent(),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_ORIG"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    assert paused1.approval_status == "PENDING_APPROVAL"
+    res_exp = runner.resume(
+        "bind_exp_1",
+        approved=True,
+        actor="alice_admin",
+        approval_ttl_seconds=-1.0,
+    )
+    assert res_exp.trajectory.termination_reason == "blocked_approval_expired"
+    assert len(exec_calls) == 0
+
+    # Case 2: Target tampering in state after approval is blocked before execution
+    agent_tamper = _TamperingAgent(tamper_target=True)
+    paused2 = runner.run(
+        task_id="bind_tamper_1",
+        task="Delete acc_ORIG",
+        agent=agent_tamper,
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_ORIG"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    assert paused2.approval_status == "PENDING_APPROVAL"
+    sess = runner._sessions["bind_tamper_1"]
+    sess["app"].update_state(sess["config"], {"current_args": {"target_id": "acc_WRONG"}})
+    res_tamper = runner.resume(
+        "bind_tamper_1",
+        approved=True,
+        actor="alice_admin",
+        approval_ttl_seconds=60.0,
+    )
+    assert res_tamper.trajectory.termination_reason == "blocked_approval_mismatch"
+    assert len(exec_calls) == 0
+
+
+def test_operator_kill_switch_halts_execution_and_cannot_be_overridden(tmp_path: Path) -> None:
+    db_file = str(tmp_path / "kill_switch.db")
+    exec_calls: list[int] = []
+
+    class _RunawayAgent:
+        def __init__(self, runner_ref: LoopGuardLangGraphRunner) -> None:
+            self.runner_ref = runner_ref
+            self.step = 0
+
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            self.step += 1
+            if self.step == 2:
+                # Operator activates kill switch after step 1 completes
+                self.runner_ref.activate_kill_switch(reason="Emergency halt", actor="sec_ops")
+            return "query_records", {"page": self.step}
+
+        def apply_recovery(
+            self,
+            action: str,
+            suggested_args: dict[str, Any] | None = None,
+            suggested_tool: str | None = None,
+        ) -> None:
+            pass
+
+    def executor(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        exec_calls.append(args["page"])
+        return {
+            "observation": {"records": [{"id": f"r_{args['page']}"}]},
+            "progress_delta": 0.3,
+            "task_completed": False,
+            "risk_level": "low",
+        }
+
+    runner = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"query_records"},
+        use_human_interrupt=False,
+        durable_db_path=db_file,
+    )
+    res = runner.run(
+        task_id="ks_task_1",
+        task="Paginate until stopped",
+        agent=_RunawayAgent(runner),
+        tool_executor=executor,
+        initial_tool="query_records",
+        initial_args={"page": 1},
+        available_actions=["CONTINUE", "STOP"],
+        max_budget=5,
+    )
+
+    assert exec_calls == [1]  # Step 1 preserved; Step 2 blocked before dispatch
+    assert res.trajectory.termination_reason == "killed_by_operator"
+    assert any(ev.get("event") == "operator_kill_switch_triggered" for ev in res.audit_log)
+
+    # Even a fresh runner pointing at the same durable DB enforces the active kill switch
+    runner2 = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"query_records"},
+        use_human_interrupt=False,
+        durable_db_path=db_file,
+    )
+    res2 = runner2.run(
+        task_id="ks_task_2",
+        task="Attempt new run while kill switch active",
+        agent=_RunawayAgent(runner2),
+        tool_executor=executor,
+        initial_tool="query_records",
+        initial_args={"page": 1},
+        available_actions=["CONTINUE", "STOP"],
+        max_budget=5,
+    )
+    assert exec_calls == [1]
+    assert res2.trajectory.termination_reason == "killed_by_operator"
+    runner2.deactivate_kill_switch()

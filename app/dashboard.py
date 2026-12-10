@@ -1,9 +1,10 @@
-"""Streamlit demonstration dashboard for LoopGuard (3-policy side-by-side comparison)."""
+"""Streamlit demonstration dashboard for LoopGuard (policy comparison, HITL approval, kill switch, and benchmarks)."""
 
 from __future__ import annotations
 
 import json
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +15,9 @@ if str(ROOT_DIR) not in sys.path:
 import pandas as pd
 import streamlit as st
 
+from loopguard.adapters.durable_checkpoint import SQLiteCheckpointSaver
 from loopguard.adapters.langgraph_adapter import LoopGuardLangGraphRunner
+from loopguard.controller.recovery import SQLiteIdempotencyStore
 from loopguard.features.extractor import FeatureExtractor
 from loopguard.policy.model_policy import LearnedModelPolicy
 from loopguard.policy.rule_policy import RuleBasedPolicy
@@ -47,6 +50,57 @@ DEMO_PRESETS: dict[str, dict[str, str]] = {
         "claim": "Compare Unprotected, Rule-Based, and Outcome-Supervised Adaptive on any of the 12 scenario families.",
     },
 }
+
+
+class _DemoDestructiveAgent:
+    """Deterministic demo agent for the interactive HITL approval & kill-switch workflow."""
+
+    def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        return "execute_sensitive_action", {"target_id": state.get("current_args", {}).get("target_id", "acc_demo_42")}
+
+    def apply_recovery(
+        self,
+        action: str,
+        suggested_args: dict[str, Any] | None = None,
+        suggested_tool: str | None = None,
+    ) -> None:
+        pass
+
+
+def _demo_destructive_executor(
+    tool_name: str,
+    args: dict[str, Any],
+    *,
+    idempotency_key: str | None = None,
+    fencing_token: int | None = None,
+) -> dict[str, Any]:
+    return {
+        "observation": {
+            "executed": True,
+            "target_id": args.get("target_id"),
+            "idempotency_key": idempotency_key,
+            "fencing_token": fencing_token,
+        },
+        "progress_delta": 1.0,
+        "task_completed": True,
+        "risk_level": "destructive",
+    }
+
+
+def _init_session_state() -> None:
+    if "hitl_db_path" not in st.session_state:
+        tmp_dir = Path(tempfile.gettempdir()) / "loopguard_dashboard"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        st.session_state.hitl_db_path = str(tmp_dir / "hitl_demo.db")
+    if "hitl_task_counter" not in st.session_state:
+        st.session_state.hitl_task_counter = 1
+    if "hitl_active_task_id" not in st.session_state:
+        st.session_state.hitl_active_task_id = None
+    if "hitl_last_result" not in st.session_state:
+        st.session_state.hitl_last_result = None
+
+
+_init_session_state()
 
 
 @st.cache_resource
@@ -82,134 +136,331 @@ def _run_three_way(family: str, seed: int) -> dict[str, Any]:
     }
 
 
-st.title("LoopGuard: Adaptive Runtime Recovery for AI Agents")
+st.title("LoopGuard: Adaptive Runtime Recovery & Safety")
 st.caption(
-    "Same task, same tools, same budget — comparing Unprotected vs. Rule-Based vs. Outcome-Supervised Adaptive."
+    "Trajectory-aware recovery policies + fail-closed authorization, action-bound HITL approval, fencing generations, and kill switch."
 )
 
-with st.container(border=True):
-    c_left, c_right = st.columns([3, 1], vertical_alignment="bottom")
-    with c_left:
-        preset = st.segmented_control(
-            "Choose scenario to compare",
-            options=list(DEMO_PRESETS.keys()),
-            default="Demo C: Cascading Failure (Rules Fail, Adaptive Wins)",
+view = st.segmented_control(
+    "Workspace view",
+    options=[
+        "Live 3-Policy Comparison",
+        "Approval Queue, Kill Switch & Durable State",
+        "Benchmarks & Generalization",
+    ],
+    default="Live 3-Policy Comparison",
+)
+if view is None:
+    view = "Live 3-Policy Comparison"
+
+if view == "Live 3-Policy Comparison":
+    with st.container(border=True):
+        c_left, c_right = st.columns([3, 1], vertical_alignment="bottom")
+        with c_left:
+            preset = st.segmented_control(
+                "Choose scenario to compare",
+                options=list(DEMO_PRESETS.keys()),
+                default="Demo C: Cascading Failure (Rules Fail, Adaptive Wins)",
+            )
+            if preset is None:
+                preset = "Demo C: Cascading Failure (Rules Fail, Adaptive Wins)"
+        with c_right:
+            seed = st.number_input("Scenario seed", min_value=0, max_value=999, value=100, step=1)
+
+        if preset == "Custom Scenario":
+            family = st.selectbox("Scenario family", list(SCENARIO_FAMILIES))
+        else:
+            family = DEMO_PRESETS[preset]["family"]
+
+        st.caption(f"**What this test demonstrates:** {DEMO_PRESETS[preset]['claim']}")
+
+    bundle = _run_three_way(family, int(seed))
+    unprot = bundle["unprotected"]
+    rule = bundle["rule_based"]
+    adaptive = bundle["adaptive"]
+    feats = bundle["features"]
+    scenario = bundle["scenario"]
+    policy_obj = _get_outcome_policy()
+
+    if adaptive.trajectory.completed and not rule.trajectory.completed:
+        st.success(
+            f"Both Unprotected and Rule-Based failed (`{rule.trajectory.termination_reason}`), "
+            f"while **Outcome-Supervised Adaptive (v{policy_obj.model_version})** recovered via "
+            f"`{', '.join(iv['action'] for iv in adaptive.trajectory.interventions)}` and completed the task.",
+            title="Adaptive Advantage Demonstrated",
+            icon=":material/auto_awesome:",
         )
-        if preset is None:
-            preset = "Demo C: Cascading Failure (Rules Fail, Adaptive Wins)"
-    with c_right:
-        seed = st.number_input("Scenario seed", min_value=0, max_value=999, value=100, step=1)
+    elif scenario.is_legitimate_repetition and adaptive.false_interventions == 0 and rule.false_interventions > 0:
+        st.success(
+            f"Rule-Based falsely intervened **{rule.false_interventions} time(s)** on legitimate polling, "
+            "whereas **Outcome-Supervised Adaptive** recognized changing backend state and finished with **0 false interventions**.",
+            title="Adaptive Advantage: Zero False Interventions",
+            icon=":material/verified:",
+        )
+    elif adaptive.trajectory.completed and adaptive.false_interventions == 0:
+        saved = max(0, unprot.wasted_calls - adaptive.wasted_calls)
+        st.info(
+            f"Outcome-Supervised Adaptive (v{policy_obj.model_version}) completed the task in {len(adaptive.trajectory.events)} calls "
+            f"(saving {saved} wasted calls vs. Unprotected, 0 false interventions).",
+            title="Execution Summary",
+            icon=":material/check_circle:",
+        )
 
-    if preset == "Custom Scenario":
-        family = st.selectbox("Scenario family", list(SCENARIO_FAMILIES))
-    else:
-        family = DEMO_PRESETS[preset]["family"]
-
-    st.caption(f"**What this test demonstrates:** {DEMO_PRESETS[preset]['claim']}")
-
-bundle = _run_three_way(family, int(seed))
-unprot = bundle["unprotected"]
-rule = bundle["rule_based"]
-adaptive = bundle["adaptive"]
-feats = bundle["features"]
-scenario = bundle["scenario"]
-
-# Outcome justification banner
-if adaptive.trajectory.completed and not rule.trajectory.completed:
-    st.success(
-        f"Both Unprotected and Rule-Based failed (`{rule.trajectory.termination_reason}`), "
-        f"while **Outcome-Supervised Adaptive** recovered via "
-        f"`{', '.join(iv['action'] for iv in adaptive.trajectory.interventions)}` and completed the task.",
-        title="Adaptive Advantage Demonstrated",
-        icon=":material/auto_awesome:",
-    )
-elif scenario.is_legitimate_repetition and adaptive.false_interventions == 0 and rule.false_interventions > 0:
-    st.success(
-        f"Rule-Based falsely intervened **{rule.false_interventions} time(s)** on legitimate polling, "
-        "whereas **Outcome-Supervised Adaptive** recognized changing backend state and finished with **0 false interventions**.",
-        title="Adaptive Advantage: Zero False Interventions",
-        icon=":material/verified:",
-    )
-elif adaptive.trajectory.completed and adaptive.false_interventions == 0:
-    saved = max(0, unprot.wasted_calls - adaptive.wasted_calls)
-    st.info(
-        f"Outcome-Supervised Adaptive completed the task in {len(adaptive.trajectory.events)} calls "
-        f"(saving {saved} wasted calls vs. Unprotected, 0 false interventions).",
-        title="Execution Summary",
-        icon=":material/check_circle:",
-    )
-
-# 1. Three-column live comparison
-st.subheader("1. Three-policy comparison (same task, same budget)")
-cols = st.columns(3)
-panels = [
-    ("Unprotected Agent", unprot),
-    ("Rule-Based LoopGuard", rule),
-    ("Outcome-Supervised Adaptive", adaptive),
-]
-
-for col, (label, res) in zip(cols, panels):
-    with col:
-        with st.container(border=True):
-            st.markdown(f"#### {label}")
-            m1, m2, m3 = st.columns(3)
-            m1.metric("Completed", "Yes" if res.trajectory.completed else "No")
-            m2.metric("Calls", f"{len(res.trajectory.events)}/{scenario.max_budget}")
-            m3.metric("Wasted", res.wasted_calls)
-
-            rows = [
-                {
-                    "Step": ev.step,
-                    "Tool": ev.tool_name,
-                    "Progress": ev.progress_delta,
-                    "Error": "Err" if ev.error else "-",
-                }
-                for ev in res.trajectory.events
-            ]
-            st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
-
-            if res.trajectory.interventions:
-                iv_df = pd.DataFrame(res.trajectory.interventions)[["step", "action", "confidence"]]
-                st.dataframe(iv_df, width="stretch", hide_index=True)
-
-# 2. Progress signals
-st.subheader("2. Extracted task-level progress signals (scenario-agnostic)")
-sig_cols = st.columns(5)
-sig_cols[0].metric("Repeated identical calls", feats.repeated_action_count)
-sig_cols[1].metric("Same tool, new args", feats.same_tool_different_args_count)
-sig_cols[2].metric("Steps since progress", feats.steps_since_progress)
-sig_cols[3].metric("Consecutive errors", feats.consecutive_errors)
-sig_cols[4].metric("Progress trend", f"{feats.progress_trend:.2f}")
-
-# 3. Aggregate Benchmark Comparison
-st.subheader("3. Aggregate benchmark across all 12 scenario families")
-bench_data = _load_json(str(ROOT_DIR / "benchmarks/results/p2_400_benchmark.json"))
-ablation_data = _load_json(str(ROOT_DIR / "benchmarks/results/p2_ablations.json"))
-
-if bench_data:
-    configs = bench_data["configurations"]
-    comp_rows = [
-        {
-            "Configuration": name,
-            "TCR (%)": m["task_completion_rate"],
-            "RSR (%)": m["recovery_success_rate"],
-            "Safe Stop (%)": m["safe_termination_rate"],
-            "Wasted Calls": m["wasted_tool_calls"],
-            "WCR (%)": m["wasted_call_reduction"] if m["wasted_call_reduction"] is not None else 0.0,
-            "FIR (%)": m["false_intervention_rate"],
-        }
-        for name, m in configs.items()
+    st.subheader("1. Three-policy comparison (same task, same budget)")
+    cols = st.columns(3)
+    panels = [
+        ("Unprotected Agent", unprot),
+        ("Rule-Based LoopGuard", rule),
+        (f"Outcome-Supervised Adaptive (v{policy_obj.model_version})", adaptive),
     ]
-    comp_df = pd.DataFrame(comp_rows)
-    b1, b2 = st.columns([3, 2])
-    with b1:
-        st.dataframe(comp_df, width="stretch", hide_index=True)
-    with b2:
-        st.bar_chart(
-            comp_df.set_index("Configuration")[["TCR (%)", "RSR (%)", "WCR (%)"]],
-            width="stretch",
+
+    for col, (label, res) in zip(cols, panels):
+        with col:
+            with st.container(border=True):
+                st.markdown(f"#### {label}")
+                m1, m2, m3 = st.columns(3)
+                m1.metric("Completed", "Yes" if res.trajectory.completed else "No")
+                m2.metric("Calls", f"{len(res.trajectory.events)}/{scenario.max_budget}")
+                m3.metric("Wasted", res.wasted_calls)
+
+                rows = [
+                    {
+                        "Step": ev.step,
+                        "Tool": ev.tool_name,
+                        "Progress": ev.progress_delta,
+                        "Error": "Err" if ev.error else "-",
+                    }
+                    for ev in res.trajectory.events
+                ]
+                st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+
+                if res.trajectory.interventions:
+                    iv_df = pd.DataFrame(res.trajectory.interventions)[["step", "action", "confidence", "reason"]]
+                    st.dataframe(iv_df, width="stretch", hide_index=True)
+
+    st.subheader("2. Progress evaluation over time & extracted signals")
+    prog_df = pd.DataFrame(
+        {
+            "Step": [ev.step for ev in adaptive.trajectory.events],
+            "Progress delta": [ev.progress_delta for ev in adaptive.trajectory.events],
+            "Cumulative progress": pd.Series([ev.progress_delta for ev in adaptive.trajectory.events]).cumsum(),
+        }
+    )
+    if not prog_df.empty:
+        st.line_chart(prog_df.set_index("Step")[["Progress delta", "Cumulative progress"]], width="stretch")
+
+    sig_cols = st.columns(5)
+    sig_cols[0].metric("Repeated identical calls", feats.repeated_action_count)
+    sig_cols[1].metric("Same tool, new args", feats.same_tool_different_args_count)
+    sig_cols[2].metric("Steps since progress", feats.steps_since_progress)
+    sig_cols[3].metric("Consecutive errors", feats.consecutive_errors)
+    sig_cols[4].metric("OOD fallback threshold", f"{policy_obj.confidence_threshold:.2f}")
+
+elif view == "Approval Queue, Kill Switch & Durable State":
+    db_path = st.session_state.hitl_db_path
+    saver = SQLiteCheckpointSaver(db_path)
+    idem_store = SQLiteIdempotencyStore(db_path)
+    runner = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"execute_sensitive_action"},
+        use_human_interrupt=True,
+        durable_db_path=db_path,
+    )
+
+    st.subheader("Operator Kill Switch & One-Click Destructive Demo")
+    ks_col1, ks_col2, ks_col3 = st.columns([2, 1, 1], vertical_alignment="bottom")
+    active_ks = runner.get_active_kill_switch()
+    with ks_col1:
+        ks_reason = st.text_input("Kill switch reason", value="Emergency operator halt")
+    with ks_col2:
+        if active_ks:
+            if st.button("Deactivate kill switch", icon=":material/play_arrow:", width="stretch"):
+                runner.deactivate_kill_switch()
+                st.rerun()
+        else:
+            if st.button("Activate kill switch", type="primary", icon=":material/emergency_home:", width="stretch"):
+                runner.activate_kill_switch(reason=ks_reason, actor="dashboard_operator")
+                st.rerun()
+    with ks_col3:
+        target_id = st.text_input("Target ID", value="acc_demo_42")
+
+    if active_ks:
+        st.error(
+            f"Kill switch ACTIVE by `{active_ks['actor']}` — reason: `{active_ks['reason']}`",
+            title="Execution Halted by Operator",
+            icon=":material/block:",
         )
 
-if ablation_data:
-    with st.expander("Ablation studies: rule-imitation vs. outcome-supervised"):
+    if st.button("Launch reproducible destructive operation", icon=":material/rocket_launch:"):
+        task_id = f"demo_hitl_{st.session_state.hitl_task_counter}"
+        st.session_state.hitl_task_counter += 1
+        res = runner.run(
+            task_id=task_id,
+            task=f"Delete sensitive account {target_id}",
+            agent=_DemoDestructiveAgent(),
+            tool_executor=_demo_destructive_executor,
+            initial_tool="execute_sensitive_action",
+            initial_args={"target_id": target_id},
+            available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+            max_budget=4,
+        )
+        st.session_state.hitl_active_task_id = task_id
+        st.session_state.hitl_last_result = {
+            "task_id": task_id,
+            "approval_status": res.approval_status,
+            "termination_reason": res.trajectory.termination_reason,
+            "completed": res.trajectory.completed,
+            "events": len(res.trajectory.events),
+            "audit_log": res.audit_log,
+        }
+
+    st.subheader("Durable Human Approval Queue (SQLite-backed)")
+    active_tid = st.session_state.hitl_active_task_id
+    pending = saver.load_session(active_tid) if active_tid else None
+    if active_tid and pending:
+        with st.container(border=True):
+            st.markdown(f"**Pending Task:** `{active_tid}` — {pending.get('task')}")
+            st.json(
+                {
+                    "tool": "execute_sensitive_action",
+                    "target_id": target_id,
+                    "status": "PENDING_APPROVAL",
+                    "fencing_generation": saver.get_fencing_generation(active_tid) or 0,
+                }
+            )
+            a1, a2, a3, a4 = st.columns([2, 1, 1, 1], vertical_alignment="bottom")
+            with a1:
+                actor_name = st.text_input("Approving actor", value="alice_admin")
+            with a2:
+                ttl_sec = st.number_input("Approval TTL (s)", min_value=5, max_value=3600, value=300)
+            with a3:
+                if st.button("Approve & Resume", type="primary", icon=":material/check:", width="stretch"):
+                    fresh_runner = LoopGuardLangGraphRunner(
+                        policy=RuleBasedPolicy(),
+                        approved_tools={"execute_sensitive_action"},
+                        use_human_interrupt=True,
+                        durable_db_path=db_path,
+                    )
+                    res = fresh_runner.resume(
+                        active_tid,
+                        approved=True,
+                        agent=_DemoDestructiveAgent(),
+                        tool_executor=_demo_destructive_executor,
+                        actor=actor_name,
+                        approval_ttl_seconds=float(ttl_sec),
+                    )
+                    st.session_state.hitl_last_result = {
+                        "task_id": active_tid,
+                        "approval_status": res.approval_status,
+                        "termination_reason": res.trajectory.termination_reason,
+                        "completed": res.trajectory.completed,
+                        "events": len(res.trajectory.events),
+                        "audit_log": res.audit_log,
+                    }
+                    st.rerun()
+            with a4:
+                if st.button("Reject", icon=":material/close:", width="stretch"):
+                    fresh_runner = LoopGuardLangGraphRunner(
+                        policy=RuleBasedPolicy(),
+                        approved_tools={"execute_sensitive_action"},
+                        use_human_interrupt=True,
+                        durable_db_path=db_path,
+                    )
+                    res = fresh_runner.resume(
+                        active_tid,
+                        approved=False,
+                        agent=_DemoDestructiveAgent(),
+                        tool_executor=_demo_destructive_executor,
+                        actor=actor_name,
+                    )
+                    st.session_state.hitl_last_result = {
+                        "task_id": active_tid,
+                        "approval_status": res.approval_status,
+                        "termination_reason": res.trajectory.termination_reason,
+                        "completed": res.trajectory.completed,
+                        "events": len(res.trajectory.events),
+                        "audit_log": res.audit_log,
+                    }
+                    st.rerun()
+    else:
+        st.info("No pending approval session. Click **Launch reproducible destructive operation** above to test durable HITL pause & resume.")
+
+    if st.session_state.hitl_last_result:
+        last = st.session_state.hitl_last_result
+        st.subheader("Latest Execution & Safety Audit Log")
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Approval status", last["approval_status"])
+        m2.metric("Completed", "Yes" if last["completed"] else "No")
+        m3.metric("Termination reason", last["termination_reason"] or "-")
+        m4.metric("Executed steps", last["events"])
+        if last["audit_log"]:
+            st.dataframe(pd.DataFrame(last["audit_log"]), width="stretch", hide_index=True)
+
+else:
+    st.subheader("1. Aggregate benchmark across 12 scenario families (420 tasks)")
+    bench_data = _load_json(str(ROOT_DIR / "benchmarks/results/p2_400_benchmark.json"))
+    ablation_data = _load_json(str(ROOT_DIR / "benchmarks/results/p2_ablations.json"))
+    lofo_data = _load_json(str(ROOT_DIR / "benchmarks/results/leave_one_family_out.json"))
+    l2fo_data = _load_json(str(ROOT_DIR / "benchmarks/results/leave_family_out.json"))
+
+    if bench_data:
+        configs = bench_data["configurations"]
+        comp_rows = [
+            {
+                "Configuration": name,
+                "TCR (%)": m["task_completion_rate"],
+                "RSR (%)": m["recovery_success_rate"],
+                "Safe Stop (%)": m["safe_termination_rate"],
+                "Wasted Calls": m["wasted_tool_calls"],
+                "WCR (%)": m["wasted_call_reduction"] if m["wasted_call_reduction"] is not None else 0.0,
+                "FIR (%)": m["false_intervention_rate"],
+            }
+            for name, m in configs.items()
+        ]
+        comp_df = pd.DataFrame(comp_rows)
+        b1, b2 = st.columns([3, 2])
+        with b1:
+            st.dataframe(comp_df, width="stretch", hide_index=True)
+        with b2:
+            st.bar_chart(
+                comp_df.set_index("Configuration")[["TCR (%)", "RSR (%)", "WCR (%)"]],
+                width="stretch",
+            )
+
+    st.subheader("2. Cross-Family Generalization (Honest Out-of-Distribution Results)")
+    g1, g2 = st.columns(2)
+    with g1:
+        if lofo_data:
+            st.metric(
+                "Macro Leave-One-Family-Out (12 families)",
+                f"{lofo_data['macro_leave_one_family_out_accuracy'] * 100:.2f}%",
+            )
+            lofo_rows = [
+                {
+                    "Held-out family": fam,
+                    "Accuracy": f"{s['accuracy'] * 100:.1f}%",
+                    "Mean confidence": s["mean_confidence"],
+                    "Low-conf OOD rate": f"{s['low_confidence_rate'] * 100:.1f}%",
+                    "n": s["test_examples"],
+                }
+                for fam, s in lofo_data["per_family"].items()
+            ]
+            st.dataframe(pd.DataFrame(lofo_rows), width="stretch", hide_index=True)
+    with g2:
+        if l2fo_data:
+            st.metric(
+                "Leave-Two-Families-Out (delayed_recovery + polling)",
+                f"{l2fo_data['cross_family_accuracy'] * 100:.2f}% (0/82)",
+            )
+            st.warning(
+                "When both `delayed_recovery_retry` and `polling_changing_state` are held out simultaneously, "
+                "the training set has zero positive `CONTINUE` examples under repeated/erroring trajectories, "
+                "causing 0/82 accuracy and overconfident OOD predictions. Deterministic `PolicyValidator` & `SafetyController` "
+                "remain mandatory.",
+                title="Why Cross-Family Generalization Fails Without Shared Failure Modes",
+                icon=":material/science:",
+            )
+
+    if ablation_data:
+        st.subheader("3. Ablation Studies")
         st.json(ablation_data["studies"])

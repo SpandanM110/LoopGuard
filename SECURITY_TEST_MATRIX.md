@@ -1,0 +1,19 @@
+# LoopGuard Security Test Matrix
+
+Maps threats (aligned with OWASP Agentic Applications 2026: tool misuse, privilege abuse, cascading failures, human-agent trust exploitation) to automated regression tests.
+
+| # | Threat | Expected LoopGuard Behavior | Automated Test |
+|---|---|---|---|
+| 1 | Prompt injection / goal drift to unauthorized tool | Deny before `tool_executor` is called | `tests/test_security_matrix.py::test_prompt_injection_to_unauthorized_tool_denied` |
+| 2 | Unknown tool appears dynamically | Fail closed (`blocked_unauthorized_tool`) with 0 executor calls | `tests/test_langgraph_adapter.py::test_unregistered_tool_is_denied_before_execution_in_strict_mode` |
+| 3 | Approval replay after execution | Approval consumed after one call; subsequent call cannot reuse | `tests/test_durable_safety.py::test_consumed_approval_allows_subsequent_ordinary_tool_execution` |
+| 4 | Approval target/argument tampering | Invalidate approval (`blocked_approval_mismatch`), 0 executor calls | `tests/test_durable_safety.py::test_approval_bound_to_exact_action_target_and_expiry` |
+| 5 | Expired human approval | Reject execution (`blocked_approval_expired`), 0 executor calls | `tests/test_durable_safety.py::test_approval_bound_to_exact_action_target_and_expiry` |
+| 6 | Tool timeout after external side effect | Mark `IN_DOUBT`; block retry until reconciled | `tests/test_durable_safety.py::test_crash_after_external_execution_blocks_duplicate_until_reconciled` |
+| 7 | Stale worker delayed request | Downstream rejects older `fencing_generation` (`1 < 2`) | `tests/test_durable_safety.py::test_concurrent_delayed_worker_a_rejected_at_downstream_boundary` |
+| 8 | Infinite retry / loop | Enforce `max_budget` and recovery intervention cap | `tests/test_security_matrix.py::test_infinite_retry_loop_bounded_by_budget` |
+| 9 | Policy unavailable / raises exception | Fail closed via `SafetyController` without crashing runtime | `tests/test_controller.py::test_safety_controller_catches_policy_exception_and_blocks_duplicate_side_effects` |
+| 10 | Policy returns malformed/invalid action | `PolicyValidator` rejects and fails closed (`STOP`) | `tests/test_controller.py::test_validator_fails_closed_on_malformed_or_disallowed_action` |
+| 11 | Low-confidence OOD model prediction | Falls back safely to `RuleBasedPolicy` (`fallback_used=True`) | `tests/test_security_matrix.py::test_low_confidence_model_falls_back_to_rule_policy` |
+| 12 | Agent tries to bypass operator kill switch | Blocked independently (`killed_by_operator`) | `tests/test_durable_safety.py::test_operator_kill_switch_halts_execution_and_cannot_be_overridden` |
+| 13 | Multi-task / cross-session isolation | Concurrent/sequential tasks do not leak approvals or trajectories | `tests/test_security_matrix.py::test_multi_task_approval_and_trajectory_isolation` |

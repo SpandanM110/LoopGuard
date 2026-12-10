@@ -115,6 +115,9 @@ class RecoveryDecision(BaseModel):
     suggested_arguments: dict[str, Any] | None = None
     suggested_tool: str | None = None
     policy_name: str = "rule_policy"
+    policy_version: str = "1.0.0"
+    fallback_used: bool = False
+    constraints_checked: list[str] = Field(default_factory=list)
 
     @field_validator("reason")
     @classmethod
