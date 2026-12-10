@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import inspect
 import json
+import math
 import operator
 import threading
 import time
@@ -37,6 +38,23 @@ from loopguard.schemas import (
 )
 
 ApprovalStatus = Literal["NONE", "PENDING_APPROVAL", "APPROVED", "REJECTED"]
+
+
+def _validate_approval_ttl(
+    ttl: float | None, *, name: str = "approval_ttl_seconds"
+) -> float | None:
+    """Require approval TTL to be None or a finite positive number."""
+    if ttl is None:
+        return None
+    if isinstance(ttl, bool):
+        raise ValueError(f"{name} must be a finite positive number or None, got bool")
+    try:
+        val = float(ttl)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite positive number or None") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{name} must be a finite positive number or None, got {ttl!r}")
+    return val
 
 
 def _extract_target(args: dict[str, Any]) -> str | None:
@@ -220,6 +238,7 @@ class LoopGuardLangGraphRunner:
             )
             if len(sec_bytes) < 16:
                 raise ValueError("approval_hmac_secret must be at least 16 bytes")
+        validated_ttl = _validate_approval_ttl(approval_ttl_seconds, name="approval_ttl_seconds")
         self.policy = policy
         self.safety_config = safety_config or SafetyConfig()
         self.progress_evaluator = progress_evaluator or DeterministicProgressEvaluator()
@@ -233,7 +252,7 @@ class LoopGuardLangGraphRunner:
         self.tool_arg_schemas = schemas_map
         self.require_tool_arg_schemas = eff_require_schemas
         self.strict_arg_types = strict_arg_types
-        self.approval_ttl_seconds = approval_ttl_seconds
+        self.approval_ttl_seconds = validated_ttl
         self.authorized_operators = authorized_operators
         self.operator_token_verifier = operator_token_verifier
         self.production_mode = production_mode
@@ -482,7 +501,31 @@ class LoopGuardLangGraphRunner:
                             "termination_reason": "blocked_approval_mismatch",
                             "messages": [{"role": "system", "content": "Persisted approval metadata mismatch"}],
                         }
-                if self.approval_hmac_secret is not None and interrupt_enabled:
+                has_state_sig = bool(state.get("approval_hmac"))
+                p_sig_meta = (
+                    (active_persisted_ref[0] or self._checkpointer.load_session(task_id))
+                    if isinstance(self._checkpointer, SQLiteCheckpointSaver)
+                    else None
+                )
+                has_persisted_sig = bool(isinstance(p_sig_meta, dict) and p_sig_meta.get("approval_hmac"))
+                if (self.approval_hmac_secret is not None or has_state_sig or has_persisted_sig) and interrupt_enabled:
+                    if self.approval_hmac_secret is None:
+                        controller.audit_log.append(
+                            {
+                                "event": "approval_rejected_missing_hmac_secret",
+                                "task_id": task_id,
+                                "tool": tool_name,
+                            }
+                        )
+                        recorder.mark_terminated("blocked_approval_mismatch", completed=False)
+                        return {
+                            "pre_check_route": "stop",
+                            "recovery_action": "STOP",
+                            "termination_reason": "blocked_approval_mismatch",
+                            "messages": [
+                                {"role": "system", "content": "Signed approval cannot be verified without approval_hmac_secret"}
+                            ],
+                        }
                     s_req_id = state.get("approval_request_id")
                     s_mac = state.get("approval_hmac")
                     if (
@@ -1097,7 +1140,11 @@ class LoopGuardLangGraphRunner:
             self.strict_tool_authorization if strict_tool_authorization is None else strict_tool_authorization
         )
         eff_store = self.idempotency_store if idempotency_store is None else idempotency_store
-        eff_ttl = self.approval_ttl_seconds if approval_ttl_seconds is None else approval_ttl_seconds
+        eff_ttl = (
+            self.approval_ttl_seconds
+            if approval_ttl_seconds is None
+            else _validate_approval_ttl(approval_ttl_seconds, name="approval_ttl_seconds")
+        )
 
         recorder = TrajectoryRecorder(task_id=task_id, task=task, max_budget=max_budget)
         controller = SafetyController(
@@ -1248,12 +1295,13 @@ class LoopGuardLangGraphRunner:
             raise PermissionError(f"Operator '{actor}' is not authorized to approve or reject '{task_id}'")
         if self.operator_token_verifier is not None and not self.operator_token_verifier(actor, operator_token):
             raise PermissionError(f"Operator '{actor}' failed authentication")
+        validated_override_ttl = _validate_approval_ttl(approval_ttl_seconds, name="approval_ttl_seconds")
 
         persisted: dict[str, Any] | None = None
         lease_token: str | None = None
         fencing_generation: int | None = None
         override_exp_for_claim = (
-            (time.time() + float(approval_ttl_seconds)) if approval_ttl_seconds is not None else None
+            (time.time() + validated_override_ttl) if validated_override_ttl is not None else None
         )
         if isinstance(self._checkpointer, SQLiteCheckpointSaver):
             claimed = self._checkpointer.claim_session_for_resume(
@@ -1358,9 +1406,33 @@ class LoopGuardLangGraphRunner:
         stats = session["stats"]
         controller = session["controller"]
 
+        # Reject signed approvals when verification secret is unavailable (prevent downgrade across restart)
+        if persisted is not None and persisted.get("approval_hmac") and self.approval_hmac_secret is None:
+            controller.audit_log.append(
+                {
+                    "event": "approval_rejected_missing_hmac_secret",
+                    "actor": actor,
+                    "task_id": task_id,
+                }
+            )
+            recorder.mark_terminated("blocked_approval_mismatch", completed=False)
+            with self._session_lock:
+                session["lease_ref"][0] = None
+                session["lease_ref"][2] = None
+                self._sessions.pop(task_id, None)
+            if isinstance(self._checkpointer, SQLiteCheckpointSaver):
+                self._checkpointer.delete_session(task_id, lease_token=lease_token)
+            return GenericRunResult(
+                trajectory=recorder.trajectory,
+                outcomes=outcomes,
+                wasted_calls=stats["wasted_calls"],
+                audit_log=list(controller.audit_log),
+                approval_status="REJECTED",
+            )
+
         # Reject expired approval requests BEFORE accepting the approval decision
         created_exp = session.get("approval_expires_at")
-        override_exp = (time.time() + float(approval_ttl_seconds)) if approval_ttl_seconds is not None else None
+        override_exp = (time.time() + validated_override_ttl) if validated_override_ttl is not None else None
         if created_exp is not None and override_exp is not None:
             effective_exp: float | None = min(float(created_exp), override_exp)
         else:

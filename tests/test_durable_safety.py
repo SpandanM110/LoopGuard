@@ -976,7 +976,7 @@ def test_approval_bound_to_exact_action_target_and_expiry(tmp_path: Path) -> Non
         durable_db_path=db_file,
     )
 
-    # Case 1: Expired approval is rejected before execution
+    # Case 1: Expired approval (valid positive fractional TTL 0.05s -> elapsed 0.1s) is rejected before execution
     paused1 = runner.run(
         task_id="bind_exp_1",
         task="Delete acc_ORIG",
@@ -986,13 +986,14 @@ def test_approval_bound_to_exact_action_target_and_expiry(tmp_path: Path) -> Non
         initial_args={"target_id": "acc_ORIG"},
         available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
         max_budget=4,
+        approval_ttl_seconds=0.05,
     )
     assert paused1.approval_status == "PENDING_APPROVAL"
+    time.sleep(0.1)
     res_exp = runner.resume(
         "bind_exp_1",
         approved=True,
         actor="alice_admin",
-        approval_ttl_seconds=-1.0,
     )
     assert res_exp.trajectory.termination_reason == "blocked_approval_expired"
     assert len(exec_calls) == 0

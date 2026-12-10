@@ -1505,7 +1505,7 @@ def test_hmac_with_shortened_ttl_override_executes_once_and_rejects_expired(tmp_
     assert len(exec_calls) == 1
     assert saver.get_highest_fencing_generation("acc_ttl_hmac") == 1
 
-    # 2. Shortened override that is already expired (-1.0s) still fails closed
+    # 2. Invalid negative resume override raises ValueError at API boundary (no session claimed/executed)
     runner.run(
         task_id="hmac_short_exp_1",
         task="Purge acc_ttl_hmac",
@@ -1516,16 +1516,16 @@ def test_hmac_with_shortened_ttl_override_executes_once_and_rejects_expired(tmp_
         available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
         max_budget=4,
     )
-    res_exp_override = _mk_runner().resume(
-        "hmac_short_exp_1",
-        True,
-        agent=_Agent(),
-        tool_executor=executor,
-        actor="alice_admin",
-        operator_token="prod-tok",
-        approval_ttl_seconds=-1.0,
-    )
-    assert res_exp_override.trajectory.termination_reason == "blocked_approval_expired"
+    with pytest.raises(ValueError, match="finite positive number"):
+        _mk_runner().resume(
+            "hmac_short_exp_1",
+            True,
+            agent=_Agent(),
+            tool_executor=executor,
+            actor="alice_admin",
+            operator_token="prod-tok",
+            approval_ttl_seconds=-1.0,
+        )
     assert len(exec_calls) == 1
     assert saver.get_highest_fencing_generation("acc_ttl_hmac") == 1
 
@@ -1552,6 +1552,181 @@ def test_hmac_with_shortened_ttl_override_executes_once_and_rejects_expired(tmp_
     assert res_exp_created.trajectory.termination_reason == "blocked_approval_expired"
     assert len(exec_calls) == 1
     assert saver.get_highest_fencing_generation("acc_ttl_hmac") == 1
+
+
+def test_signed_approval_restart_without_secret_fails_closed(tmp_path: Path) -> None:
+    """Resuming an originally signed approval on a runner without approval_hmac_secret must fail closed."""
+    from examples.external_service_demo import DownstreamLedgerService
+    from loopguard.adapters.durable_checkpoint import SQLiteCheckpointSaver
+
+    runtime_db = str(tmp_path / "downgrade_hmac_rt.db")
+    ledger = DownstreamLedgerService(tmp_path / "downgrade_hmac_ledger.db")
+    saver = SQLiteCheckpointSaver(runtime_db)
+    exec_calls: list[dict[str, Any]] = []
+
+    class _Agent:
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "execute_sensitive_action", {"target_id": "acc_dg"}
+
+        def apply_recovery(self, action: str, suggested_args: Any = None, suggested_tool: Any = None) -> None:
+            pass
+
+    def executor(
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+        fencing_token: int | None = None,
+    ) -> dict[str, Any]:
+        exec_calls.append(dict(args))
+        return ledger.execute(tool_name, args, idempotency_key=idempotency_key, fencing_token=fencing_token)
+
+    def _mk_runner(secret: str | None) -> LoopGuardLangGraphRunner:
+        return LoopGuardLangGraphRunner(
+            policy=RuleBasedPolicy(),
+            approved_tools={"execute_sensitive_action"},
+            tool_arg_schemas={"execute_sensitive_action": {"required": ["target_id"], "allowed_keys": ["target_id"]}},
+            authorized_operators={"alice_admin"},
+            operator_token_verifier=lambda actor, tok: actor == "alice_admin" and tok == "prod-tok",
+            production_mode=True,
+            use_human_interrupt=True,
+            durable_db_path=runtime_db,
+            approval_hmac_secret=secret,
+        )
+
+    # 1. Signed approval created with secret, then restarted runner WITHOUT secret attempts resume
+    signed_runner = _mk_runner("super-secret-hmac-key")
+    signed_runner.run(
+        task_id="dg_signed_1",
+        task="Purge acc_dg",
+        agent=_Agent(),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_dg"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+
+    unsigned_restarted = _mk_runner(None)
+    res_dg = unsigned_restarted.resume(
+        "dg_signed_1",
+        True,
+        agent=_Agent(),
+        tool_executor=executor,
+        actor="alice_admin",
+        operator_token="prod-tok",
+    )
+    assert res_dg.trajectory.termination_reason == "blocked_approval_mismatch"
+    assert any(ev.get("event") == "approval_rejected_missing_hmac_secret" for ev in res_dg.audit_log)
+    assert len(exec_calls) == 0
+    assert saver.get_highest_fencing_generation("acc_dg") == 0
+
+    # 2. Originally unsigned approval still works cleanly on an unsigned runner
+    unsigned_restarted.run(
+        task_id="dg_unsigned_2",
+        task="Purge acc_dg",
+        agent=_Agent(),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_dg"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    res_ok = _mk_runner(None).resume(
+        "dg_unsigned_2",
+        True,
+        agent=_Agent(),
+        tool_executor=executor,
+        actor="alice_admin",
+        operator_token="prod-tok",
+    )
+    assert res_ok.trajectory.completed is True
+    assert len(exec_calls) == 1
+    assert saver.get_highest_fencing_generation("acc_dg") == 1
+
+
+import pytest as _pytest
+
+
+@_pytest.mark.parametrize(
+    "bad_ttl",
+    [float("nan"), float("inf"), float("-inf"), 0.0, -1.0, True],
+)
+def test_approval_ttl_validation_rejects_invalid_values_across_entry_points(
+    tmp_path: Path, bad_ttl: Any
+) -> None:
+    """Constructor, run(), and resume() must all reject non-finite or non-positive TTL values."""
+    from loopguard.adapters.durable_checkpoint import SQLiteCheckpointSaver
+
+    db_file = str(tmp_path / "ttl_val.db")
+    saver = SQLiteCheckpointSaver(db_file)
+    exec_calls: list[str] = []
+
+    class _Agent:
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "execute_sensitive_action", {"target_id": "acc_ttl_val"}
+
+        def apply_recovery(self, action: str, suggested_args: Any = None, suggested_tool: Any = None) -> None:
+            pass
+
+    def executor(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        exec_calls.append(tool_name)
+        return {"observation": {"ok": True}, "progress_delta": 1.0, "task_completed": True}
+
+    # 1. Constructor
+    with _pytest.raises(ValueError, match="finite positive number"):
+        LoopGuardLangGraphRunner(approval_ttl_seconds=bad_ttl)
+
+    runner = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"execute_sensitive_action"},
+        tool_arg_schemas={"execute_sensitive_action": {"required": ["target_id"], "allowed_keys": ["target_id"]}},
+        authorized_operators={"alice_admin"},
+        operator_token_verifier=lambda actor, tok: actor == "alice_admin" and tok == "prod-tok",
+        production_mode=True,
+        use_human_interrupt=True,
+        approval_ttl_seconds=None,
+        durable_db_path=db_file,
+    )
+
+    # 2. run()
+    with _pytest.raises(ValueError, match="finite positive number"):
+        runner.run(
+            task_id="bad_run_ttl",
+            task="Purge acc_ttl_val",
+            agent=_Agent(),
+            tool_executor=executor,
+            initial_tool="execute_sensitive_action",
+            initial_args={"target_id": "acc_ttl_val"},
+            available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+            max_budget=4,
+            approval_ttl_seconds=bad_ttl,
+        )
+
+    # 3. resume()
+    runner.run(
+        task_id="valid_pending_ttl",
+        task="Purge acc_ttl_val",
+        agent=_Agent(),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_ttl_val"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+        approval_ttl_seconds=0.5,
+    )
+    with _pytest.raises(ValueError, match="finite positive number"):
+        runner.resume(
+            "valid_pending_ttl",
+            True,
+            actor="alice_admin",
+            operator_token="prod-tok",
+            approval_ttl_seconds=bad_ttl,
+        )
+
+    assert len(exec_calls) == 0
+    assert saver.get_highest_fencing_generation("acc_ttl_val") == 0
+
 
 
 
