@@ -512,3 +512,86 @@ def test_stale_worker_blocked_at_execution_boundary_after_lease_expiry(tmp_path:
     assert res_b.trajectory.completed is True
     assert res_b.approval_status == "APPROVED"
     assert len(exec_calls) == 1
+
+
+def test_long_running_resume_renews_lease_and_prevents_takeover(tmp_path: Path) -> None:
+    db_file = str(tmp_path / "long_renew.db")
+    exec_calls: list[str] = []
+
+    class _MultiStepAgent:
+        def __init__(self) -> None:
+            self.step = 0
+
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            self.step += 1
+            if self.step == 1:
+                return "execute_sensitive_action", {"target_id": "acc_long"}
+            if self.step == 2:
+                return "query_records", {"page": 1}
+            return "query_records", {"page": 2}
+
+        def apply_recovery(
+            self,
+            action: str,
+            suggested_args: dict[str, Any] | None = None,
+            suggested_tool: str | None = None,
+        ) -> None:
+            pass
+
+    def executor(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        exec_calls.append(tool_name)
+        time.sleep(0.14)
+        if tool_name == "execute_sensitive_action":
+            return {
+                "observation": {"ok": True},
+                "progress_delta": 0.4,
+                "task_completed": False,
+                "risk_level": "destructive",
+            }
+        page = args.get("page", 1)
+        return {
+            "observation": {"records": [{"id": f"r_{page}"}]},
+            "progress_delta": 0.3,
+            "task_completed": page >= 2,
+            "risk_level": "low",
+        }
+
+    runner = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"execute_sensitive_action", "query_records"},
+        use_human_interrupt=True,
+        durable_db_path=db_file,
+    )
+    paused = runner.run(
+        task_id="long_renew_1",
+        task="Purge then paginate records",
+        agent=_MultiStepAgent(),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_long"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=5,
+    )
+    assert paused.approval_status == "PENDING_APPROVAL"
+
+    competitor_claims: list[Any] = []
+
+    def _compete() -> None:
+        saver = SQLiteCheckpointSaver(db_file)
+        for delay in (0.18, 0.14):
+            time.sleep(delay)
+            competitor_claims.append(saver.claim_session_for_resume("long_renew_1", lease_seconds=5.0))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        comp_fut = pool.submit(_compete)
+        res = runner.resume(
+            "long_renew_1",
+            approved=True,
+            lease_seconds=0.25,
+        )
+        comp_fut.result()
+
+    assert res.trajectory.completed is True
+    assert res.approval_status == "APPROVED"
+    assert exec_calls == ["execute_sensitive_action", "query_records", "query_records"]
+    assert all(claim is None for claim in competitor_claims)

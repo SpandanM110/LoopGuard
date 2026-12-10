@@ -163,9 +163,19 @@ class LoopGuardLangGraphRunner:
         eval_state: dict[str, Any],
         stats: dict[str, int],
         interrupt_enabled: bool,
-        lease_ref: list[str | None] | None = None,
+        lease_ref: list[Any] | None = None,
     ) -> Any:
-        active_lease_ref = lease_ref if lease_ref is not None else [None]
+        active_lease_ref: list[Any] = lease_ref if lease_ref is not None else [None, 30.0]
+
+        def _verify_and_renew_lease() -> bool:
+            if active_lease_ref[0] is not None and isinstance(self._checkpointer, SQLiteCheckpointSaver):
+                return self._checkpointer.renew_lease(
+                    task_id,
+                    str(active_lease_ref[0]),
+                    lease_seconds=float(active_lease_ref[1]),
+                )
+            return True
+
         def agent_node(state: AgentState) -> dict[str, Any]:
             tool_name, args = agent.next_call(dict(state))
             return {
@@ -181,16 +191,15 @@ class LoopGuardLangGraphRunner:
             pre_risk = controller.get_tool_risk(tool_name)
             fp = SafetyController._call_fingerprint(tool_name, args)
 
-            # 0. Verify lease ownership at execution boundary when resuming a durable session
-            if active_lease_ref[0] is not None and isinstance(self._checkpointer, SQLiteCheckpointSaver):
-                if not self._checkpointer.verify_lease(task_id, active_lease_ref[0]):
-                    recorder.mark_terminated("blocked_stale_lease", completed=False)
-                    return {
-                        "pre_check_route": "stop",
-                        "recovery_action": "STOP",
-                        "termination_reason": "blocked_stale_lease",
-                        "messages": [{"role": "system", "content": "Blocked execution by expired lease"}],
-                    }
+            # 0. Verify & renew lease ownership at execution boundary when resuming a durable session
+            if not _verify_and_renew_lease():
+                recorder.mark_terminated("blocked_stale_lease", completed=False)
+                return {
+                    "pre_check_route": "stop",
+                    "recovery_action": "STOP",
+                    "termination_reason": "blocked_stale_lease",
+                    "messages": [{"role": "system", "content": "Blocked execution by expired lease"}],
+                }
 
             # 1. Fail-closed authorization BEFORE calling tool_executor
             if not controller.is_tool_authorized(tool_name):
@@ -244,6 +253,20 @@ class LoopGuardLangGraphRunner:
             args = dict(state["current_args"])
             pre_risk = controller.get_tool_risk(tool_name)
             idem_key = state.get("idempotency_key") or controller.get_idempotency_key(tool_name, args)
+
+            # Narrow pre-dispatch window; note true atomic external fencing requires downstream enforcement.
+            if not _verify_and_renew_lease():
+                controller.complete_tool_execution(
+                    tool_name, args, pre_risk, error="Lease expired before dispatch", uncertain=False
+                )
+                recorder.mark_terminated("blocked_stale_lease", completed=False)
+                return {
+                    "completed": False,
+                    "recovery_action": "STOP",
+                    "termination_reason": "blocked_stale_lease",
+                    "human_approved": None,
+                    "approved_call_fingerprint": None,
+                }
 
             try:
                 if _accepts_idempotency_key(tool_executor):
@@ -359,6 +382,17 @@ class LoopGuardLangGraphRunner:
                     "recovery_confidence": 1.0,
                     "suggested_arguments": None,
                     "suggested_tool": None,
+                }
+
+            if not _verify_and_renew_lease():
+                recorder.mark_terminated("blocked_stale_lease", completed=False)
+                return {
+                    "recovery_action": "STOP",
+                    "recovery_reason": "Lease renewal failed",
+                    "recovery_confidence": 1.0,
+                    "suggested_arguments": None,
+                    "suggested_tool": None,
+                    "termination_reason": "blocked_stale_lease",
                 }
 
             if state["tool_call_count"] >= state["max_budget"]:
@@ -567,7 +601,7 @@ class LoopGuardLangGraphRunner:
         outcomes: list[RecoveryOutcome] = []
         eval_state: dict[str, Any] = {"seen_ids": set(), "seen_semantic_keys": set()}
         stats = {"wasted_calls": 0}
-        lease_ref: list[str | None] = [None]
+        lease_ref: list[Any] = [None, 30.0]
 
         app = self._build_graph(
             task_id=task_id,
@@ -701,7 +735,7 @@ class LoopGuardLangGraphRunner:
                     "seen_semantic_keys": set(persisted.get("eval_seen_semantic_keys", [])),
                 }
                 stats = {"wasted_calls": persisted["wasted_calls"]}
-                lease_ref_reconstructed: list[str | None] = [lease_token]
+                lease_ref_reconstructed: list[Any] = [lease_token, lease_seconds]
                 app = self._build_graph(
                     task_id=task_id,
                     agent=agent,
@@ -732,6 +766,7 @@ class LoopGuardLangGraphRunner:
                             f"Session '{task_id}' is not awaiting approval (status={session['approval_status']})"
                         )
                 session["lease_ref"][0] = lease_token
+                session["lease_ref"][1] = lease_seconds
                 session["approval_status"] = "RESUMING"
             else:
                 raise KeyError(f"No pending approval session found for task_id='{task_id}'")
