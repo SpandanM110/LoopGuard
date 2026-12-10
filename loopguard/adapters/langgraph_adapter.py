@@ -402,6 +402,26 @@ class LoopGuardLangGraphRunner:
                     "messages": [{"role": "system", "content": "Blocked duplicate side-effecting call"}],
                 }
 
+            # 5. Allocate execution fencing generation ONLY AFTER approval binding and idempotency pass
+            if active_lease_ref[0] is not None and isinstance(self._checkpointer, SQLiteCheckpointSaver):
+                gen = self._checkpointer.allocate_fencing_generation(
+                    task_id,
+                    str(active_lease_ref[0]),
+                    target_or_args=args,
+                )
+                if gen is None:
+                    controller.complete_tool_execution(
+                        tool_name, args, pre_risk, error="Stale lease before fencing allocation", uncertain=False
+                    )
+                    recorder.mark_terminated("blocked_stale_lease", completed=False)
+                    return {
+                        "pre_check_route": "stop",
+                        "recovery_action": "STOP",
+                        "termination_reason": "blocked_stale_lease",
+                        "messages": [{"role": "system", "content": "Blocked execution by expired lease"}],
+                    }
+                active_lease_ref[2] = gen
+
             return {
                 "pre_check_route": "execute_tool",
                 "current_args": args,
@@ -1041,7 +1061,7 @@ class LoopGuardLangGraphRunner:
             claimed = self._checkpointer.claim_session_for_resume(
                 task_id,
                 lease_seconds=lease_seconds,
-                allocate_fencing=bool(approved),
+                allocate_fencing=False,
                 approval_ttl_override_expires_at=override_exp_for_claim,
             )
             if claimed is None:

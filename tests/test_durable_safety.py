@@ -783,17 +783,18 @@ def test_downstream_fencing_token_and_idempotency_reject_stale_worker(tmp_path: 
 
     assert res_a.trajectory.termination_reason == "blocked_stale_lease"
     assert res_b.trajectory.completed is True
-    assert accepted_gens == [2]
+    # Worker A stalled before pre-execution validation, so it consumed zero generations and Worker B got gen 1.
+    assert accepted_gens == [1]
 
-    # Even if stale Worker A's generation-1 call arrives late at the downstream service, it is rejected.
+    # A stale lower generation (< 1) arriving late at the downstream service is rejected.
     stale_res = fenced_executor(
         "execute_sensitive_action",
         {"target_id": "acc_fence"},
         idempotency_key="late_key",
-        fencing_token=1,
+        fencing_token=0,
     )
     assert stale_res["error"] is not None
-    assert rejected_gens == [1]
+    assert rejected_gens == [0]
 
 
 def test_positional_only_executor_args_and_heartbeat_shutdown_under_contention(tmp_path: Path) -> None:

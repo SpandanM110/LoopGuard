@@ -1111,5 +1111,115 @@ def test_conflicting_explicit_fencing_scope_rejected(tmp_path: Path) -> None:
     assert saver.get_highest_fencing_generation("acc_real") == 0
 
 
+def test_missing_target_fencing_scope_validation_cases(tmp_path: Path) -> None:
+    import pytest
+    from loopguard.adapters.durable_checkpoint import SQLiteCheckpointSaver
+
+    saver = SQLiteCheckpointSaver(str(tmp_path / "missing_target_scopes.db"))
+
+    # 1. Missing target + explicit non-global scope -> reject
+    saver.save_session("mt_1", {"task_id": "mt_1"}, status="PENDING_APPROVAL")
+    with pytest.raises(ValueError, match="conflicts with canonical target scope"):
+        saver.claim_session_for_resume("mt_1", fencing_scope="resource:account_123")
+    assert saver.get_highest_fencing_generation("account_123") == 0
+    assert saver.get_highest_fencing_generation(None) == 0
+
+    # 2. Missing target + explicit resource:global -> accept (gen=1)
+    claimed_global = saver.claim_session_for_resume("mt_1", fencing_scope="resource:global")
+    assert claimed_global is not None and claimed_global[2] == 1
+
+    # 3. Missing target + persisted mismatched fencing_scope -> reject
+    saver.save_session(
+        "mt_2",
+        {"task_id": "mt_2", "fencing_scope": "resource:account_999"},
+        status="PENDING_APPROVAL",
+    )
+    with pytest.raises(ValueError, match="conflicts with canonical target scope"):
+        saver.claim_session_for_resume("mt_2")
+    assert saver.get_highest_fencing_generation("account_999") == 0
+
+    # 4. Missing target + no explicit scope -> uses resource:global (gen=2)
+    saver.save_session("mt_3", {"task_id": "mt_3"}, status="PENDING_APPROVAL")
+    claimed_default = saver.claim_session_for_resume("mt_3")
+    assert claimed_default is not None and claimed_default[2] == 2
+    assert saver.get_highest_fencing_generation(None) == 2
+
+
+def test_approval_binding_mismatch_does_not_allocate_fencing_generation(tmp_path: Path) -> None:
+    """Mismatched/tampered approval state failing pre-execution binding must consume zero fencing generations."""
+    from examples.external_service_demo import DownstreamLedgerService
+    from loopguard.adapters.durable_checkpoint import SQLiteCheckpointSaver
+
+    runtime_db = str(tmp_path / "binding_zero_gen_rt.db")
+    ledger = DownstreamLedgerService(tmp_path / "binding_zero_gen_ledger.db")
+    saver = SQLiteCheckpointSaver(runtime_db)
+    exec_calls: list[dict[str, Any]] = []
+
+    class _Agent:
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "execute_sensitive_action", {"target_id": "acc_shared"}
+
+        def apply_recovery(self, action: str, suggested_args: Any = None, suggested_tool: Any = None) -> None:
+            pass
+
+    def executor(
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+        fencing_token: int | None = None,
+    ) -> dict[str, Any]:
+        exec_calls.append(dict(args))
+        return ledger.execute(tool_name, args, idempotency_key=idempotency_key, fencing_token=fencing_token)
+
+    def _mk_runner() -> LoopGuardLangGraphRunner:
+        return LoopGuardLangGraphRunner(
+            policy=RuleBasedPolicy(),
+            approved_tools={"execute_sensitive_action"},
+            tool_arg_schemas={"execute_sensitive_action": {"required": ["target_id"], "allowed_keys": ["target_id"]}},
+            authorized_operators={"alice_admin"},
+            operator_token_verifier=lambda actor, tok: actor == "alice_admin" and tok == "prod-tok",
+            production_mode=True,
+            use_human_interrupt=True,
+            durable_db_path=runtime_db,
+        )
+
+    runner = _mk_runner()
+    # First valid task commits generation 1
+    runner.run(
+        task_id="bind_valid_1",
+        task="Purge acc_shared",
+        agent=_Agent(),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_shared"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    res_1 = runner.resume("bind_valid_1", True, actor="alice_admin", operator_token="prod-tok")
+    assert res_1.trajectory.completed is True
+    assert saver.get_highest_fencing_generation("acc_shared") == 1
+
+    # Second task is tampered before resume -> fails approval binding and consumes ZERO generations
+    runner.run(
+        task_id="bind_tamper_2",
+        task="Purge acc_shared",
+        agent=_Agent(),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_shared"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    sess = runner._sessions["bind_tamper_2"]
+    sess["app"].update_state(sess["config"], {"current_args": {"target_id": "acc_TAMPERED"}})
+    res_tamper = runner.resume("bind_tamper_2", True, actor="alice_admin", operator_token="prod-tok")
+    assert res_tamper.trajectory.termination_reason == "blocked_approval_mismatch"
+    assert len(exec_calls) == 1
+    assert saver.get_highest_fencing_generation("acc_shared") == 1
+    assert saver.get_highest_fencing_generation("acc_TAMPERED") == 0
+
+
+
 
 
