@@ -375,8 +375,319 @@ def test_realistic_sqlite_downstream_ledger_rejects_stale_fencing_and_dedups(tmp
 
     stale = ledger.execute("execute_sensitive_action", {"target_id": "acc_9"}, idempotency_key="k2", fencing_token=1)
     assert stale["error"] is not None
-    assert "Stale fencing_token=1 < 2" in stale["error"]
+    assert "Stale fencing_token=1 <= 2" in stale["error"]
 
     dedup = ledger.execute("execute_sensitive_action", {"target_id": "acc_9"}, idempotency_key="k1", fencing_token=1)
     assert dedup["observation"]["deduplicated"] is True
+
+
+def test_resource_scoped_fencing_rejects_stale_task_a_across_different_task_ids(tmp_path: Path) -> None:
+    """Two different task IDs targeting the same resource share monotonic fencing generations."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from examples.external_service_demo import DownstreamLedgerService
+    from loopguard.adapters.durable_checkpoint import SQLiteCheckpointSaver
+
+    runtime_db = str(tmp_path / "cross_task_runtime.db")
+    ledger = DownstreamLedgerService(tmp_path / "cross_task_ledger.db")
+    saver = SQLiteCheckpointSaver(runtime_db)
+
+    # Task A and Task B both target acc_shared
+    saver.save_session(
+        "task_a",
+        {"task_id": "task_a", "approved_target": "acc_shared"},
+        status="PENDING_APPROVAL",
+    )
+    saver.save_session(
+        "task_b",
+        {"task_id": "task_b", "approved_target": "acc_shared"},
+        status="PENDING_APPROVAL",
+    )
+
+    claim_a = saver.claim_session_for_resume("task_a", lease_seconds=5.0)
+    claim_b = saver.claim_session_for_resume("task_b", lease_seconds=5.0)
+    assert claim_a is not None and claim_b is not None
+    _, _, gen_a = claim_a
+    _, _, gen_b = claim_b
+    assert gen_a == 1
+    assert gen_b == 2
+
+    # Concurrent delayed arrival: Task B (gen 2) commits first, delayed Task A (gen 1) is rejected
+    def run_b() -> dict[str, Any]:
+        return ledger.execute(
+            "execute_sensitive_action",
+            {"target_id": "acc_shared", "op": "b"},
+            idempotency_key="idem_b",
+            fencing_token=gen_b,
+        )
+
+    def run_a_delayed() -> dict[str, Any]:
+        import time
+
+        time.sleep(0.05)
+        return ledger.execute(
+            "execute_sensitive_action",
+            {"target_id": "acc_shared", "op": "a"},
+            idempotency_key="idem_a",
+            fencing_token=gen_a,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fb = pool.submit(run_b)
+        fa = pool.submit(run_a_delayed)
+        res_b = fb.result()
+        res_a = fa.result()
+
+    assert res_b["observation"]["committed"] is True
+    assert res_a["error"] is not None
+    assert "Stale fencing_token=1 <= 2" in res_a["error"]
+
+
+def test_downstream_idempotency_key_reuse_conflict_rejected(tmp_path: Path) -> None:
+    from examples.external_service_demo import DownstreamLedgerService
+
+    ledger = DownstreamLedgerService(tmp_path / "key_reuse.db")
+    first = ledger.execute(
+        "charge_card",
+        {"target_id": "acc_1", "amount": 50},
+        idempotency_key="shared_key_1",
+        fencing_token=1,
+    )
+    assert first["observation"]["committed"] is True
+
+    # Same key + same fingerprint -> deduplicated
+    repeat = ledger.execute(
+        "charge_card",
+        {"target_id": "acc_1", "amount": 50},
+        idempotency_key="shared_key_1",
+        fencing_token=1,
+    )
+    assert repeat["observation"]["deduplicated"] is True
+
+    # Same key + different arguments -> conflict rejected
+    diff_args = ledger.execute(
+        "charge_card",
+        {"target_id": "acc_1", "amount": 999},
+        idempotency_key="shared_key_1",
+        fencing_token=2,
+    )
+    assert diff_args["observation"]["rejected"] == "idempotency_conflict"
+    assert diff_args["error"] is not None
+
+    # Same key + different resource -> conflict rejected
+    diff_res = ledger.execute(
+        "charge_card",
+        {"target_id": "acc_2", "amount": 50},
+        idempotency_key="shared_key_1",
+        fencing_token=2,
+    )
+    assert diff_res["observation"]["rejected"] == "idempotency_conflict"
+
+    # Same key + different tool -> conflict rejected
+    diff_tool = ledger.execute(
+        "refund_card",
+        {"target_id": "acc_1", "amount": 50},
+        idempotency_key="shared_key_1",
+        fencing_token=2,
+    )
+    assert diff_tool["observation"]["rejected"] == "idempotency_conflict"
+
+
+def test_production_mode_fails_closed_without_operator_auth(tmp_path: Path) -> None:
+    import pytest
+
+    db_file = str(tmp_path / "prod_fail.db")
+    with pytest.raises(PermissionError, match="production_mode=True"):
+        LoopGuardLangGraphRunner(
+            policy=RuleBasedPolicy(),
+            approved_tools={"execute_sensitive_action"},
+            use_human_interrupt=True,
+            durable_db_path=db_file,
+            production_mode=True,
+        )
+    with pytest.raises(PermissionError, match="production_mode=True"):
+        LoopGuardLangGraphRunner(
+            policy=RuleBasedPolicy(),
+            approved_tools={"execute_sensitive_action"},
+            authorized_operators={"alice_admin"},
+            operator_token_verifier=None,
+            use_human_interrupt=True,
+            durable_db_path=db_file,
+            production_mode=True,
+        )
+    with pytest.raises(ValueError, match="production_mode=True"):
+        LoopGuardLangGraphRunner(
+            policy=RuleBasedPolicy(),
+            approved_tools={"execute_sensitive_action"},
+            authorized_operators={"alice_admin"},
+            operator_token_verifier=lambda a, t: True,
+            use_human_interrupt=False,
+            durable_db_path=db_file,
+            production_mode=True,
+        )
+
+
+def test_pydantic_argument_normalization_coercion_defaults_nested_extra_and_strict(tmp_path: Path) -> None:
+    from pydantic import BaseModel, ConfigDict
+
+    class _NestedMeta(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        reason: str = "cleanup"
+
+    class _SensitiveArgs(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        target_id: str
+        count: int
+        dry_run: bool = True
+        meta: _NestedMeta = _NestedMeta()
+
+    executed_args: list[dict[str, Any]] = []
+
+    class _Agent:
+        def __init__(self, args: dict[str, Any]) -> None:
+            self.args = args
+
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "execute_sensitive_action", self.args
+
+        def apply_recovery(self, action: str, suggested_args: Any = None, suggested_tool: Any = None) -> None:
+            pass
+
+    def executor(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        executed_args.append(dict(args))
+        return {"observation": {"ok": True}, "progress_delta": 1.0, "task_completed": True}
+
+    # 1. Non-strict: coerces "42" -> 42 and populates defaults & nested model into executed args
+    runner = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"execute_sensitive_action"},
+        tool_arg_schemas={"execute_sensitive_action": _SensitiveArgs},
+        use_human_interrupt=False,
+        durable_db_path=str(tmp_path / "norm_ok.db"),
+    )
+    res_ok = runner.run(
+        task_id="norm_1",
+        task="Run normalized action",
+        agent=_Agent({"target_id": "acc_norm", "count": "42"}),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_norm", "count": "42"},
+        available_actions=["CONTINUE", "STOP"],
+        max_budget=3,
+    )
+    assert res_ok.trajectory.completed is True
+    assert executed_args[0] == {
+        "target_id": "acc_norm",
+        "count": 42,
+        "dry_run": True,
+        "meta": {"reason": "cleanup"},
+    }
+
+    # 2. Extra field rejected
+    res_extra = runner.run(
+        task_id="norm_extra",
+        task="Extra field",
+        agent=_Agent({"target_id": "acc_norm", "count": 1, "evil": True}),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_norm", "count": 1, "evil": True},
+        available_actions=["CONTINUE", "STOP"],
+        max_budget=3,
+    )
+    assert (res_extra.trajectory.termination_reason or "").startswith("blocked_invalid_arguments")
+
+    # 3. Strict mode rejects coerced string "42"
+    strict_runner = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"execute_sensitive_action"},
+        tool_arg_schemas={"execute_sensitive_action": _SensitiveArgs},
+        strict_arg_types=True,
+        require_tool_arg_schemas=True,
+        use_human_interrupt=False,
+        durable_db_path=str(tmp_path / "norm_strict.db"),
+    )
+    res_strict = strict_runner.run(
+        task_id="norm_strict",
+        task="Strict reject coercion",
+        agent=_Agent({"target_id": "acc_norm", "count": "42"}),
+        tool_executor=executor,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_norm", "count": "42"},
+        available_actions=["CONTINUE", "STOP"],
+        max_budget=3,
+    )
+    assert (res_strict.trajectory.termination_reason or "").startswith("blocked_invalid_arguments")
+    assert len(executed_args) == 1
+
+
+def test_downstream_crash_and_in_doubt_reconciliation(tmp_path: Path) -> None:
+    from examples.external_service_demo import DownstreamLedgerService
+    from loopguard.controller.recovery import SafetyController, SQLiteIdempotencyStore
+
+    runtime_db = str(tmp_path / "crash_idem.db")
+    ledger = DownstreamLedgerService(tmp_path / "crash_ledger.db")
+
+    def crashing_after_commit_executor(
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+        fencing_token: int | None = None,
+    ) -> dict[str, Any]:
+        # External commit succeeds, then transport drops before response returns to LoopGuard
+        res = ledger.execute(tool_name, args, idempotency_key=idempotency_key, fencing_token=fencing_token)
+        assert res["observation"]["committed"] is True
+        raise TimeoutError("Transport dropped after downstream commit")
+
+    class _Agent:
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "unstable_api", {"target_id": "acc_crash", "amount": 25}
+
+        def apply_recovery(self, action: str, suggested_args: Any = None, suggested_tool: Any = None) -> None:
+            pass
+
+    runner = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"unstable_api"},
+        use_human_interrupt=False,
+        durable_db_path=runtime_db,
+    )
+    res = runner.run(
+        task_id="crash_1",
+        task="Transfer 25",
+        agent=_Agent(),
+        tool_executor=crashing_after_commit_executor,
+        initial_tool="unstable_api",
+        initial_args={"target_id": "acc_crash", "amount": 25},
+        available_actions=["CONTINUE", "STOP"],
+        max_budget=3,
+    )
+    assert "uncertain_execution_in_doubt" in (res.trajectory.termination_reason or "")
+
+    # Blind retry from a restarted runner is blocked until IN_DOUBT is reconciled
+    restarted = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"unstable_api"},
+        use_human_interrupt=False,
+        durable_db_path=runtime_db,
+    )
+    blocked = restarted.run(
+        task_id="crash_1_retry",
+        task="Transfer 25",
+        agent=_Agent(),
+        tool_executor=ledger.execute,
+        initial_tool="unstable_api",
+        initial_args={"target_id": "acc_crash", "amount": 25},
+        available_actions=["CONTINUE", "STOP"],
+        max_budget=3,
+    )
+    assert blocked.trajectory.termination_reason == "blocked_duplicate_side_effect"
+
+    # Reconciling IN_DOUBT -> SUCCEEDED keeps duplicate permanently blocked
+    fp = SafetyController._call_fingerprint("unstable_api", {"target_id": "acc_crash", "amount": 25})
+    store = SQLiteIdempotencyStore(runtime_db)
+    assert store.get_state(fp) == "IN_DOUBT"
+    assert store.reconcile(fp, succeeded=True) is True
+    assert store.reserve(fp) is False
+
 

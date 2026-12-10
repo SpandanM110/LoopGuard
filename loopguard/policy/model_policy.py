@@ -73,7 +73,7 @@ class LearnedModelPolicy(RecoveryPolicy):
                 meta_sha256 = meta.get("artifact_sha256")
             except Exception:
                 pass
-        target_hash = expected_sha256 or (meta_sha256 if verify_integrity and self.model_path.resolve() == DEFAULT_MODEL_PATH.resolve() else None)
+        target_hash = expected_sha256 or (meta_sha256 if verify_integrity and meta_sha256 is not None else None)
         if target_hash is not None:
             actual_hash = hashlib.sha256(self.model_path.read_bytes()).hexdigest()
             if actual_hash != target_hash:

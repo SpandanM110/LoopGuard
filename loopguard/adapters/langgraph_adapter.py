@@ -149,10 +149,24 @@ class LoopGuardLangGraphRunner:
         idempotency_store: InMemoryIdempotencyStore | SQLiteIdempotencyStore | None = None,
         durable_db_path: str | None = None,
         tool_arg_schemas: dict[str, Any] | None = None,
+        require_tool_arg_schemas: bool = False,
+        strict_arg_types: bool = False,
         approval_ttl_seconds: float | None = 300.0,
         authorized_operators: set[str] | None = None,
         operator_token_verifier: Callable[[str, str | None], bool] | None = None,
+        production_mode: bool = False,
     ) -> None:
+        if production_mode:
+            if not strict_tool_authorization or approved_tools is None or len(approved_tools) == 0:
+                raise ValueError("production_mode=True requires strict_tool_authorization=True and approved_tools")
+            if not use_human_interrupt:
+                raise ValueError("production_mode=True requires use_human_interrupt=True")
+            if durable_db_path is None:
+                raise ValueError("production_mode=True requires durable_db_path for persistent safety state")
+            if not authorized_operators or operator_token_verifier is None:
+                raise PermissionError(
+                    "production_mode=True requires both authorized_operators and operator_token_verifier"
+                )
         self.policy = policy
         self.safety_config = safety_config or SafetyConfig()
         self.progress_evaluator = progress_evaluator or DeterministicProgressEvaluator()
@@ -164,9 +178,12 @@ class LoopGuardLangGraphRunner:
         self.use_human_interrupt = use_human_interrupt
         self.durable_db_path = durable_db_path
         self.tool_arg_schemas = tool_arg_schemas or {}
+        self.require_tool_arg_schemas = require_tool_arg_schemas
+        self.strict_arg_types = strict_arg_types
         self.approval_ttl_seconds = approval_ttl_seconds
         self.authorized_operators = authorized_operators
         self.operator_token_verifier = operator_token_verifier
+        self.production_mode = production_mode
         if idempotency_store is not None:
             self.idempotency_store: InMemoryIdempotencyStore | SQLiteIdempotencyStore = idempotency_store
         elif durable_db_path is not None:
@@ -259,10 +276,8 @@ class LoopGuardLangGraphRunner:
 
         def pre_execution_guard_node(state: AgentState) -> dict[str, Any]:
             tool_name = state["current_tool"]
-            args = dict(state["current_args"])
+            raw_args = dict(state["current_args"])
             pre_risk = controller.get_tool_risk(tool_name)
-            fp = SafetyController._call_fingerprint(tool_name, args)
-            target = _extract_target(args)
 
             # -1. Operator kill switch (independent of agent or policy)
             ks = self.get_active_kill_switch(task_id)
@@ -304,8 +319,8 @@ class LoopGuardLangGraphRunner:
                     "messages": [{"role": "system", "content": f"Blocked unauthorized tool: {tool_name}"}],
                 }
 
-            # 1b. Schema validation of tool arguments BEFORE approval or execution
-            args_ok, args_err = controller.validate_tool_arguments(tool_name, args)
+            # 1b. Normalize & validate tool arguments BEFORE approval binding, idempotency, or execution
+            args_ok, args, args_err = controller.normalize_and_validate_tool_arguments(tool_name, raw_args)
             if not args_ok:
                 controller.audit_log.append(
                     {
@@ -321,6 +336,9 @@ class LoopGuardLangGraphRunner:
                     "termination_reason": f"blocked_invalid_arguments: {args_err}",
                     "messages": [{"role": "system", "content": f"Blocked invalid tool arguments: {args_err}"}],
                 }
+
+            fp = SafetyController._call_fingerprint(tool_name, args)
+            target = _extract_target(args)
 
             # 2. Verify approval binding (task, tool, normalized args, target, actor, expiry)
             if state.get("human_approved") and state.get("approved_call_fingerprint") is not None:
@@ -355,6 +373,7 @@ class LoopGuardLangGraphRunner:
                 return {
                     "pre_check_route": "ask_human",
                     "recovery_action": "ASK_HUMAN",
+                    "current_args": args,
                     "approved_tool": tool_name,
                     "approved_call_fingerprint": fp,
                     "approved_target": target,
@@ -374,6 +393,7 @@ class LoopGuardLangGraphRunner:
 
             return {
                 "pre_check_route": "execute_tool",
+                "current_args": args,
                 "idempotency_key": controller.get_idempotency_key(tool_name, args),
             }
 
@@ -868,6 +888,8 @@ class LoopGuardLangGraphRunner:
             strict_tool_authorization=eff_strict,
             idempotency_store=eff_store,
             tool_arg_schemas=self.tool_arg_schemas,
+            require_tool_arg_schemas=self.require_tool_arg_schemas,
+            strict_arg_types=self.strict_arg_types,
         )
         outcomes: list[RecoveryOutcome] = []
         eval_state: dict[str, Any] = {"seen_ids": set(), "seen_semantic_keys": set()}
@@ -986,6 +1008,10 @@ class LoopGuardLangGraphRunner:
         approval_ttl_seconds: float | None = None,
     ) -> GenericRunResult:
         """Resume a paused human-approval execution with operator auth and creation-time TTL checks."""
+        if self.production_mode and (not self.authorized_operators or self.operator_token_verifier is None):
+            raise PermissionError("production_mode=True requires configured operator authentication")
+        if not actor or not str(actor).strip():
+            raise PermissionError("Operator actor identity must be non-empty")
         if self.authorized_operators is not None and actor not in self.authorized_operators:
             raise PermissionError(f"Operator '{actor}' is not authorized to approve or reject '{task_id}'")
         if self.operator_token_verifier is not None and not self.operator_token_verifier(actor, operator_token):
@@ -1029,6 +1055,8 @@ class LoopGuardLangGraphRunner:
                     strict_tool_authorization=persisted["strict_tool_authorization"],
                     idempotency_store=self.idempotency_store,
                     tool_arg_schemas=self.tool_arg_schemas,
+                    require_tool_arg_schemas=self.require_tool_arg_schemas,
+                    strict_arg_types=self.strict_arg_types,
                 )
                 controller.audit_log = list(persisted.get("audit_log", []))
                 outcomes = [

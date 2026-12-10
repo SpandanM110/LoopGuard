@@ -30,10 +30,17 @@
 
 - **Command:** `python -m training.evaluate_generalization` -> [`benchmarks/results/leave_one_family_out.json`](benchmarks/results/leave_one_family_out.json)
 - **Macro LOFO Accuracy (Full TF-IDF + Numeric):** `21.42%` (`0.2142`)
-- **Macro LOFO Accuracy (Numeric-Only Feature Ablation, no TF-IDF text):** `39.68%` (`0.3968`, `+18.26%` lift!)
+- **Macro LOFO Accuracy (Numeric-Only Feature Ablation, no TF-IDF text):** `39.68%` (`0.3968`, `+18.26%`)
   - Removing TF-IDF task text caused `goal_drift` LOFO accuracy to jump `0.00% -> 100.00%`, `productive_repetition` `0.00% -> 71.15%`, `delayed_recovery_retry` `46.67% -> 66.67%`, and `repeated_identical_calls` `38.67% -> 60.00%`.
+  - **Confusion breakdown for the 4 families remaining at `0.00%` LOFO:**
+    - `high_risk_ambiguity`: `ASK_HUMAN -> CONTINUE` (`15/15`, because `is_destructive=1` appears only in this family).
+    - `legitimate_pagination`: `CONTINUE -> RETRY_MODIFIED` (`45/45`).
+    - `polling_changing_state`: `CONTINUE -> RETRY_MODIFIED` (`37/37`).
+    - `multi_tool_cascading_failure`: `REPLAN -> SWITCH_TOOL` (`15/30`) and `CONTINUE -> RETRY_MODIFIED` (`15/30`, because `REPLAN` only exists in this family).
+- **Runtime Evaluation of Numeric-Only Ablation vs. Rule Baseline & Deployed Full Model (why we did NOT replace the deployed model):**
+  - **60 known-family tasks (`12 families x 5 seeds`):** `deployed_full` (`100.00%` completion, `52` wasted) > `numeric_only_ablation` (`86.67%` completion, `128` wasted) > `rule_based` (`83.33%` completion, `107` wasted).
+  - **40 unseen tool-schema tasks (`unseen_scenarios.py`):** `rule_based` (`50.00%`, `100` wasted), `deployed_full` (`50.00%`, `170` wasted), `numeric_only_ablation` (`50.00%`, `180` wasted).
 - **Leave-Two-Families-Out (`delayed_recovery_retry` + `polling_changing_state`):** `0/82` (`0.00%`)
 - **Root-Cause Diagnosis:**
-  1. TF-IDF n-grams on task wording caused the classifier to memorize family-specific phrasing instead of progress invariants.
-  2. In the dataset, `delayed_recovery_retry` (`225` examples) and `polling_changing_state` (`187` examples) are the **only** families where `CONTINUE` is the counterfactual target despite `consecutive_errors >= 2` or `repeated_action_count >= 2` (with changing observations). When both are held out, the remaining 10 training families contain zero positive `CONTINUE` examples in those feature regions.
-  3. Raw predicted probabilities from `HistGradientBoostingClassifier` are overconfident on OOD families (e.g., `mean_conf = 1.0000` on `goal_drift`, `high_risk_ambiguity`, and `polling_changing_state` despite `0.00%` accuracy). Therefore, confidence-based fallback (`0.55`) catches only a subset of OOD failures, and deterministic `PolicyValidator` + `SafetyController` remain mandatory.
+  1. TF-IDF n-grams on task wording caused family-phrasing memorization, hurting cross-family transfer, yet numeric trajectory features alone still suffer when an action class (`REPLAN`, `ASK_HUMAN`) or edge case (`polling`, `pagination`) is absent from the remaining training families and slightly degrade runtime completion/efficiency on known families (`86.67%` vs `100%`).
+  2. Raw predicted probabilities from `HistGradientBoostingClassifier` are overconfident on OOD families (`mean_conf = 1.0000` on `goal_drift`, `high_risk_ambiguity`, and `polling_changing_state` despite `0.00%` accuracy). Deterministic `PolicyValidator` and `SafetyController` therefore remain mandatory.

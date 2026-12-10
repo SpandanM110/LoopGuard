@@ -176,6 +176,8 @@ class SafetyController:
         strict_tool_authorization: bool = True,
         idempotency_store: InMemoryIdempotencyStore | SQLiteIdempotencyStore | None = None,
         tool_arg_schemas: dict[str, Any] | None = None,
+        require_tool_arg_schemas: bool = False,
+        strict_arg_types: bool = False,
     ) -> None:
         self.config = config or SafetyConfig()
         self.validator = PolicyValidator(self.config)
@@ -184,38 +186,51 @@ class SafetyController:
         self.strict_tool_authorization = strict_tool_authorization
         self.idempotency_store = idempotency_store or InMemoryIdempotencyStore()
         self.tool_arg_schemas = tool_arg_schemas or {}
+        self.require_tool_arg_schemas = require_tool_arg_schemas
+        self.strict_arg_types = strict_arg_types
         self._lock = threading.Lock()
         self.audit_log: list[dict[str, Any]] = []
 
-    def validate_tool_arguments(self, tool_name: str, arguments: Any) -> tuple[bool, str | None]:
-        """Validate tool arguments against a registered Pydantic model or schema dict before execution."""
+    def normalize_and_validate_tool_arguments(
+        self, tool_name: str, arguments: Any, strict_types: bool | None = None
+    ) -> tuple[bool, dict[str, Any], str | None]:
+        """Validate and normalize tool arguments, returning the exact dict to execute."""
         if not isinstance(arguments, dict):
-            return False, "Tool arguments must be a dictionary"
+            return False, {}, "Tool arguments must be a dictionary"
         schema = self.tool_arg_schemas.get(tool_name)
         if schema is None:
-            return True, None
+            if self.require_tool_arg_schemas:
+                return False, {}, f"Missing required argument schema for tool '{tool_name}'"
+            return True, dict(arguments), None
+        use_strict = self.strict_arg_types if strict_types is None else strict_types
         # Pydantic BaseModel class support
         if isinstance(schema, type) and hasattr(schema, "model_validate"):
             try:
-                schema.model_validate(arguments)
-                return True, None
+                validated_model = schema.model_validate(arguments, strict=use_strict)
+                return True, validated_model.model_dump(), None
             except Exception as exc:
-                return False, f"Argument schema validation failed: {exc}"
+                return False, {}, f"Argument schema validation failed: {exc}"
         if isinstance(schema, dict):
             required = schema.get("required", [])
             for req in required:
                 if req not in arguments or arguments[req] is None or arguments[req] == "":
-                    return False, f"Missing or empty required argument: {req}"
+                    return False, {}, f"Missing or empty required argument: {req}"
             allowed = schema.get("allowed_keys")
             if allowed is not None:
                 extra = set(arguments.keys()) - set(allowed)
                 if extra:
-                    return False, f"Unexpected arguments: {sorted(extra)}"
+                    return False, {}, f"Unexpected arguments: {sorted(extra)}"
             types_map: dict[str, Any] = schema.get("types", {})
             for key, expected_type in types_map.items():
                 if key in arguments and not isinstance(arguments[key], expected_type):
-                    return False, f"Invalid type for argument '{key}'"
-        return True, None
+                    return False, {}, f"Invalid type for argument '{key}'"
+            return True, dict(arguments), None
+        return True, dict(arguments), None
+
+    def validate_tool_arguments(self, tool_name: str, arguments: Any) -> tuple[bool, str | None]:
+        """Backward-compatible boolean wrapper around normalize_and_validate_tool_arguments."""
+        ok, _, err = self.normalize_and_validate_tool_arguments(tool_name, arguments)
+        return ok, err
 
     @staticmethod
     def max_risk(pre_risk: ToolRiskLevel, reported_risk: ToolRiskLevel) -> ToolRiskLevel:

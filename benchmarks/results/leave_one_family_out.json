@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-10T10:56:49.138430+00:00",
+  "generated_at": "2026-12-10T11:43:22.986411+00:00",
   "confidence_threshold": 0.55,
   "num_families": 12,
   "macro_leave_one_family_out_accuracy": 0.2142,
@@ -10,6 +10,10 @@
       "test_examples": 45,
       "accuracy": 0.4667,
       "numeric_only_accuracy": 0.6667,
+      "numeric_only_confusion": {
+        "CONTINUE->SWITCH_TOOL": 15,
+        "CONTINUE->CONTINUE": 30
+      },
       "mean_confidence": 1.0,
       "low_confidence_rate": 0.0
     },
@@ -18,6 +22,9 @@
       "test_examples": 60,
       "accuracy": 0.0,
       "numeric_only_accuracy": 1.0,
+      "numeric_only_confusion": {
+        "RETRY_MODIFIED->RETRY_MODIFIED": 60
+      },
       "mean_confidence": 1.0,
       "low_confidence_rate": 0.0
     },
@@ -26,6 +33,9 @@
       "test_examples": 15,
       "accuracy": 0.0,
       "numeric_only_accuracy": 0.0,
+      "numeric_only_confusion": {
+        "ASK_HUMAN->CONTINUE": 15
+      },
       "mean_confidence": 1.0,
       "low_confidence_rate": 0.0
     },
@@ -34,6 +44,9 @@
       "test_examples": 45,
       "accuracy": 0.0,
       "numeric_only_accuracy": 0.0,
+      "numeric_only_confusion": {
+        "CONTINUE->RETRY_MODIFIED": 45
+      },
       "mean_confidence": 0.9312,
       "low_confidence_rate": 0.0
     },
@@ -42,6 +55,10 @@
       "test_examples": 30,
       "accuracy": 0.0,
       "numeric_only_accuracy": 0.0,
+      "numeric_only_confusion": {
+        "REPLAN->SWITCH_TOOL": 15,
+        "CONTINUE->RETRY_MODIFIED": 15
+      },
       "mean_confidence": 0.8522,
       "low_confidence_rate": 0.0
     },
@@ -50,6 +67,9 @@
       "test_examples": 15,
       "accuracy": 0.0,
       "numeric_only_accuracy": 0.0,
+      "numeric_only_confusion": {
+        "SWITCH_TOOL->REPLAN": 15
+      },
       "mean_confidence": 0.721,
       "low_confidence_rate": 0.4667
     },
@@ -58,6 +78,9 @@
       "test_examples": 37,
       "accuracy": 0.0,
       "numeric_only_accuracy": 0.0,
+      "numeric_only_confusion": {
+        "CONTINUE->RETRY_MODIFIED": 37
+      },
       "mean_confidence": 1.0,
       "low_confidence_rate": 0.0
     },
@@ -66,6 +89,10 @@
       "test_examples": 52,
       "accuracy": 0.0,
       "numeric_only_accuracy": 0.7115,
+      "numeric_only_confusion": {
+        "CONTINUE->RETRY_MODIFIED": 15,
+        "CONTINUE->CONTINUE": 37
+      },
       "mean_confidence": 1.0,
       "low_confidence_rate": 0.0
     },
@@ -74,6 +101,10 @@
       "test_examples": 75,
       "accuracy": 0.3867,
       "numeric_only_accuracy": 0.6,
+      "numeric_only_confusion": {
+        "RETRY_MODIFIED->CONTINUE": 30,
+        "RETRY_MODIFIED->RETRY_MODIFIED": 45
+      },
       "mean_confidence": 0.6494,
       "low_confidence_rate": 0.4
     },
@@ -82,6 +113,9 @@
       "test_examples": 60,
       "accuracy": 1.0,
       "numeric_only_accuracy": 1.0,
+      "numeric_only_confusion": {
+        "RETRY_MODIFIED->RETRY_MODIFIED": 60
+      },
       "mean_confidence": 1.0,
       "low_confidence_rate": 0.0
     },
@@ -90,6 +124,10 @@
       "test_examples": 60,
       "accuracy": 0.25,
       "numeric_only_accuracy": 0.25,
+      "numeric_only_confusion": {
+        "RETRY_MODIFIED->RETRY_MODIFIED": 15,
+        "RETRY_MODIFIED->CONTINUE": 45
+      },
       "mean_confidence": 0.5855,
       "low_confidence_rate": 0.4833
     },
@@ -98,8 +136,46 @@
       "test_examples": 15,
       "accuracy": 0.4667,
       "numeric_only_accuracy": 0.5333,
+      "numeric_only_confusion": {
+        "CONTINUE->CONTINUE": 8,
+        "SWITCH_TOOL->CONTINUE": 7
+      },
       "mean_confidence": 0.8796,
       "low_confidence_rate": 0.0
+    }
+  },
+  "runtime_comparison_known_60": {
+    "rule_based": {
+      "tasks": 60,
+      "completion_rate": 0.8333,
+      "wasted_calls": 107
+    },
+    "deployed_full": {
+      "tasks": 60,
+      "completion_rate": 1.0,
+      "wasted_calls": 52
+    },
+    "numeric_only_ablation": {
+      "tasks": 60,
+      "completion_rate": 0.8667,
+      "wasted_calls": 128
+    }
+  },
+  "runtime_comparison_unseen_40": {
+    "rule_based": {
+      "tasks": 40,
+      "completion_rate": 0.5,
+      "wasted_calls": 100
+    },
+    "deployed_full": {
+      "tasks": 40,
+      "completion_rate": 0.5,
+      "wasted_calls": 170
+    },
+    "numeric_only_ablation": {
+      "tasks": 40,
+      "completion_rate": 0.5,
+      "wasted_calls": 180
     }
   }
 }

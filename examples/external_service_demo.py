@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
 import tempfile
 from pathlib import Path
@@ -11,8 +13,25 @@ from loopguard.adapters.langgraph_adapter import LoopGuardLangGraphRunner
 from loopguard.policy.rule_policy import RuleBasedPolicy
 
 
+def _canonical_resource_id(args: dict[str, Any]) -> str:
+    for key in ("target_id", "target", "account_id", "record_id", "item_id", "resource_id"):
+        val = args.get(key)
+        if val is not None and str(val) != "":
+            return str(val)
+    return "global"
+
+
+def _canonical_request_fingerprint(tool_name: str, resource_id: str, args: dict[str, Any]) -> str:
+    payload = json.dumps(
+        {"tool": tool_name, "resource_id": resource_id, "args": args},
+        sort_keys=True,
+        default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 class DownstreamLedgerService:
-    """SQLite-backed downstream service enforcing atomic fencing generations and idempotency keys."""
+    """SQLite-backed downstream service enforcing resource-scoped fencing & request-bound idempotency."""
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = str(db_path)
@@ -29,6 +48,7 @@ class DownstreamLedgerService:
                 """
                 CREATE TABLE IF NOT EXISTS executed_ops (
                     idempotency_key TEXT PRIMARY KEY,
+                    request_fingerprint TEXT NOT NULL,
                     resource_id TEXT NOT NULL,
                     action TEXT NOT NULL,
                     fencing_generation INTEGER NOT NULL
@@ -47,19 +67,40 @@ class DownstreamLedgerService:
         idempotency_key: str | None = None,
         fencing_token: int | None = None,
     ) -> dict[str, Any]:
-        resource_id = str(args.get("target_id") or args.get("record_id") or "global")
+        resource_id = _canonical_resource_id(args)
+        req_fp = _canonical_request_fingerprint(tool_name, resource_id, args)
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
             if idempotency_key is not None:
                 existing = conn.execute(
-                    "SELECT action, fencing_generation FROM executed_ops WHERE idempotency_key = ?",
+                    "SELECT request_fingerprint, resource_id, action, fencing_generation "
+                    "FROM executed_ops WHERE idempotency_key = ?",
                     (idempotency_key,),
                 ).fetchone()
                 if existing is not None:
+                    existing_fp, existing_res, existing_action, _ = existing
+                    if existing_fp != req_fp or existing_res != resource_id or existing_action != tool_name:
+                        conn.execute("ROLLBACK")
+                        return {
+                            "observation": {
+                                "rejected": "idempotency_conflict",
+                                "idempotency_key": idempotency_key,
+                            },
+                            "error": (
+                                f"Idempotency conflict: key '{idempotency_key}' was reused with "
+                                f"different tool/resource/arguments"
+                            ),
+                            "progress_delta": 0.0,
+                            "task_completed": False,
+                        }
                     conn.execute("COMMIT")
                     return {
-                        "observation": {"deduplicated": True, "action": existing[0]},
+                        "observation": {
+                            "deduplicated": True,
+                            "resource_id": existing_res,
+                            "action": existing_action,
+                        },
                         "progress_delta": 1.0,
                         "task_completed": True,
                     }
@@ -70,11 +111,11 @@ class DownstreamLedgerService:
                     (resource_id,),
                 ).fetchone()
                 highest = int(row[0]) if row is not None else 0
-                if fencing_token < highest:
+                if fencing_token <= highest:
                     conn.execute("ROLLBACK")
                     return {
                         "observation": {"rejected": "stale_fencing_generation"},
-                        "error": f"Stale fencing_token={fencing_token} < {highest}",
+                        "error": f"Stale fencing_token={fencing_token} <= {highest} for resource '{resource_id}'",
                         "progress_delta": 0.0,
                         "task_completed": False,
                     }
@@ -86,9 +127,9 @@ class DownstreamLedgerService:
 
             if idempotency_key is not None:
                 conn.execute(
-                    "INSERT INTO executed_ops(idempotency_key, resource_id, action, fencing_generation) "
-                    "VALUES(?, ?, ?, ?)",
-                    (idempotency_key, resource_id, tool_name, int(fencing_token or 0)),
+                    "INSERT INTO executed_ops(idempotency_key, request_fingerprint, resource_id, action, fencing_generation) "
+                    "VALUES(?, ?, ?, ?, ?)",
+                    (idempotency_key, req_fp, resource_id, tool_name, int(fencing_token or 0)),
                 )
             conn.execute("COMMIT")
             return {
@@ -132,6 +173,7 @@ def main() -> None:
             tool_arg_schemas={"execute_sensitive_action": {"required": ["target_id"], "allowed_keys": ["target_id"]}},
             authorized_operators={"alice_admin"},
             operator_token_verifier=lambda actor, tok: actor == "alice_admin" and tok == "demo-secret",
+            production_mode=True,
             use_human_interrupt=True,
             approval_ttl_seconds=120.0,
             durable_db_path=str(runtime_db),

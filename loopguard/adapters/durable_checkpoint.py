@@ -84,6 +84,14 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                 )
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS lg_resource_fences (
+                    fencing_scope TEXT PRIMARY KEY,
+                    highest_generation INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS lg_kill_switch (
                     scope TEXT PRIMARY KEY,
                     active INTEGER NOT NULL,
@@ -334,8 +342,21 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
         if lease_seconds <= 0 or lease_seconds > 3600:
             raise ValueError("lease_seconds must be in (0, 3600]")
 
+    @staticmethod
+    def _resolve_fencing_scope(
+        task_id: str, payload: dict[str, Any], explicit_scope: str | None = None
+    ) -> str:
+        """Resolve canonical ownership domain so fencing generations stay monotonic per resource/scope."""
+        if explicit_scope:
+            return explicit_scope
+        if payload.get("fencing_scope"):
+            return str(payload["fencing_scope"])
+        if payload.get("approved_target"):
+            return f"resource:{payload['approved_target']}"
+        return f"task:{task_id}"
+
     def claim_session_for_resume(
-        self, task_id: str, lease_seconds: float = 30.0
+        self, task_id: str, lease_seconds: float = 30.0, fencing_scope: str | None = None
     ) -> tuple[dict[str, Any], str, int] | None:
         """Atomically claim PENDING_APPROVAL (or expired RESUMING) and return (payload, lease_token, fencing_generation)."""
         self._validate_lease_seconds(lease_seconds)
@@ -347,21 +368,33 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
-                    "SELECT status, lease_expires_at, fencing_generation, session_json "
+                    "SELECT status, lease_expires_at, session_json "
                     "FROM lg_approval_sessions WHERE task_id = ?",
                     (task_id,),
                 ).fetchone()
                 if row is None:
                     conn.execute("ROLLBACK")
                     return None
-                status, cur_exp, cur_gen, sess_json = row
+                status, cur_exp, sess_json = row
                 can_claim = (status == "PENDING_APPROVAL") or (
                     status == "RESUMING" and cur_exp is not None and float(cur_exp) < now
                 )
                 if not can_claim:
                     conn.execute("ROLLBACK")
                     return None
-                new_gen = int(cur_gen or 0) + 1
+                sess_payload = json.loads(sess_json)
+                eff_scope = self._resolve_fencing_scope(task_id, sess_payload, fencing_scope)
+                conn.execute(
+                    "INSERT INTO lg_resource_fences(fencing_scope, highest_generation) VALUES(?, 1) "
+                    "ON CONFLICT(fencing_scope) DO UPDATE SET highest_generation = highest_generation + 1",
+                    (eff_scope,),
+                )
+                new_gen = int(
+                    conn.execute(
+                        "SELECT highest_generation FROM lg_resource_fences WHERE fencing_scope = ?",
+                        (eff_scope,),
+                    ).fetchone()[0]
+                )
                 cur = conn.execute(
                     "UPDATE lg_approval_sessions SET status = 'RESUMING', lease_token = ?, "
                     "lease_expires_at = ?, fencing_generation = ? "
@@ -372,7 +405,7 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                     conn.execute("ROLLBACK")
                     return None
                 conn.execute("COMMIT")
-                return json.loads(sess_json), lease_token, new_gen
+                return sess_payload, lease_token, new_gen
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
