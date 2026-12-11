@@ -1,0 +1,102 @@
+{
+  "generated_at": "2026-12-11T16:48:02.143343+00:00",
+  "git_commit": "70369e10ad83329d5a9238deadb1041d7f3d7cf2",
+  "splits": {
+    "train": {
+      "count": 1698,
+      "unique_groups": 50,
+      "action_distribution": {
+        "RETRY_MODIFIED": 849,
+        "CONTINUE": 674,
+        "SWITCH_TOOL": 75,
+        "ASK_HUMAN": 50,
+        "REPLAN": 50
+      },
+      "family_distribution": {
+        "repeated_identical_calls": 249,
+        "legitimate_pagination": 149,
+        "temporary_api_failure": 50,
+        "persistent_api_failure": 50,
+        "repeated_search_results": 200,
+        "goal_drift": 200,
+        "high_risk_ambiguity": 50,
+        "productive_repetition": 175,
+        "polling_changing_state": 125,
+        "semantically_equivalent_observations": 200,
+        "delayed_recovery_retry": 150,
+        "multi_tool_cascading_failure": 100
+      },
+      "label_sources": {
+        "counterfactual_counterexample": 899,
+        "counterfactual_outcome_verified": 799
+      }
+    },
+    "validation": {
+      "count": 342,
+      "unique_groups": 10,
+      "action_distribution": {
+        "RETRY_MODIFIED": 171,
+        "CONTINUE": 136,
+        "SWITCH_TOOL": 15,
+        "ASK_HUMAN": 10,
+        "REPLAN": 10
+      },
+      "family_distribution": {
+        "repeated_identical_calls": 51,
+        "legitimate_pagination": 31,
+        "temporary_api_failure": 10,
+        "persistent_api_failure": 10,
+        "repeated_search_results": 40,
+        "goal_drift": 40,
+        "high_risk_ambiguity": 10,
+        "productive_repetition": 35,
+        "polling_changing_state": 25,
+        "semantically_equivalent_observations": 40,
+        "delayed_recovery_retry": 30,
+        "multi_tool_cascading_failure": 20
+      },
+      "label_sources": {
+        "counterfactual_counterexample": 181,
+        "counterfactual_outcome_verified": 161
+      }
+    },
+    "test": {
+      "count": 509,
+      "unique_groups": 15,
+      "action_distribution": {
+        "RETRY_MODIFIED": 255,
+        "CONTINUE": 202,
+        "SWITCH_TOOL": 22,
+        "ASK_HUMAN": 15,
+        "REPLAN": 15
+      },
+      "family_distribution": {
+        "repeated_identical_calls": 75,
+        "legitimate_pagination": 45,
+        "temporary_api_failure": 15,
+        "persistent_api_failure": 15,
+        "repeated_search_results": 60,
+        "goal_drift": 60,
+        "high_risk_ambiguity": 15,
+        "productive_repetition": 52,
+        "polling_changing_state": 37,
+        "semantically_equivalent_observations": 60,
+        "delayed_recovery_retry": 45,
+        "multi_tool_cascading_failure": 30
+      },
+      "label_sources": {
+        "counterfactual_counterexample": 269,
+        "counterfactual_outcome_verified": 240
+      }
+    }
+  },
+  "disjointness_checks": {
+    "train_val_group_overlap": 0,
+    "train_test_group_overlap": 0,
+    "val_test_group_overlap": 0,
+    "train_test_task_text_overlap": 0,
+    "benchmark_seed_overlap_count": 0,
+    "benchmark_seed_overlap_groups": []
+  },
+  "limitations": "Dataset records originate from simulator counterfactual rollouts; ASK_HUMAN appears primarily in high_risk_ambiguity and REPLAN primarily in multi_tool_cascading_failure."
+}

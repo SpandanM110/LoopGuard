@@ -31,7 +31,8 @@ flowchart TD
 
 1. **LangGraph Adapter (`loopguard/adapters/langgraph_adapter.py`)**
    - Defines typed `AgentState` with `operator.add` reducers for `messages` and `trajectory`.
-   - Compiles an explicit `StateGraph` with `MemorySaver` checkpointing and conditional routing across all six recovery actions.
+   - Compiles an explicit `StateGraph` with `MemorySaver` (in-memory dev/sim) or `SQLiteCheckpointSaver` (durable HITL / `production_mode=True`) checkpointing and conditional routing across all six recovery actions.
+   - Enforces pre-execution authorization, argument schema normalization, keyed HMAC-SHA256 approval binding, creation-time approval TTL (`require_approval_expiry`), `IN_DOUBT` uncertain-outcome protection, and operator kill switches before `tool_executor` dispatch.
 2. **Trajectory Monitor (`loopguard/monitoring/trajectory.py`, `progress.py`)**
    - Records ordered `ToolEvent`s with deterministic SHA-256 observation hashes, errors, timestamps, and progress deltas.
    - Persists trajectories to JSONL for deterministic replay and auditability.
@@ -54,4 +55,6 @@ Downstream integrations requiring distributed stale-worker rejection and idempot
 2. **Atomic Generation & Fingerprint Enforcement:**
    - Downstream tools accepting `fencing_token: int` must atomically reject `fencing_token <= highest_generation` for the same resource scope inside their commit transaction.
    - Downstream tools accepting `idempotency_key: str` must bind the key to a canonical `(tool, resource_id, normalized_args)` fingerprint, deduplicating identical retries while rejecting conflicting reuse.
-3. **Production Mode Defaults:** `LoopGuardLangGraphRunner(..., production_mode=True)` fails closed unless `strict_tool_authorization=True`, non-empty `approved_tools`, `require_tool_arg_schemas=True` with schemas for every approved tool, `use_human_interrupt=True`, `durable_db_path`, `authorized_operators`, and `operator_token_verifier` are all configured.
+3. **Production Mode Defaults & HTTP API Boundary (`app/main.py`):**
+   - `LoopGuardLangGraphRunner(..., production_mode=True)` fails closed unless `strict_tool_authorization=True`, non-empty `approved_tools`, `require_tool_arg_schemas=True` with schemas for every approved tool, `use_human_interrupt=True`, `durable_db_path`, `authorized_operators`, `operator_token_verifier`, and finite positive `approval_ttl_seconds` (when `require_approval_expiry=True`) are all configured.
+   - Protected `/api/v1/*` HTTP endpoints enforce `X-Operator-Id` / `X-Operator-Token` authentication, expose readiness (`/api/v1/health/ready`, HTTP `503` when credentials, model, or SQLite DB are unavailable) separately from liveness (`/health`, `/api/v1/health/live`), and isolate legacy simulator demo routes behind `LOOPGUARD_DISABLE_LEGACY_DEMO=1`. See [`EXECUTOR_CONTRACT.md`](EXECUTOR_CONTRACT.md) for external HTTP/Python integration contracts.

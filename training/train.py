@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import time
 from datetime import datetime, timezone
@@ -108,6 +109,7 @@ def train_model(
         "validation_accuracy": round(val_acc, 4),
         "classes": list(pipeline.classes_),
         "artifact_path": str(out_path),
+        "artifact_sha256": hashlib.sha256(out_path.read_bytes()).hexdigest(),
     }
     Path(metadata_out).write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 

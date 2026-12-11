@@ -259,5 +259,72 @@ def test_full_api_approval_lifecycle_across_restart_and_kill_switch(tmp_path) ->
         health = client.get("/api/v1/health/detailed")
         assert health.status_code == 200
         assert health.json()["protected_runtime_configured"] is True
+        assert health.json()["ready"] is True
+    finally:
+        configure_runtime_container(None)
+
+
+def test_liveness_readiness_separation_and_legacy_demo_isolation(tmp_path, monkeypatch) -> None:
+    """NEW-01/NEW-02/NEW-06/DEP-07: Readiness returns 503 across failure modes while liveness stays 200."""
+    from app.main import RuntimeServiceContainer, configure_runtime_container
+
+    configure_runtime_container(None)
+    monkeypatch.delenv("LOOPGUARD_OPERATOR_TOKENS", raising=False)
+    monkeypatch.delenv("LOOPGUARD_APPROVAL_HMAC_SECRET", raising=False)
+    monkeypatch.delenv("LOOPGUARD_DISABLE_LEGACY_DEMO", raising=False)
+
+    # 1. Model present, protected config missing -> liveness 200, readiness 503
+    assert client.get("/health").status_code == 200
+    assert client.get("/api/v1/health/live").status_code == 200
+    r_no_cfg = client.get("/api/v1/health/ready")
+    assert r_no_cfg.status_code == 503
+    assert r_no_cfg.json()["ready"] is False
+    assert r_no_cfg.json()["protected_runtime_configured"] is False
+    assert client.get("/api/v1/health/detailed").status_code == 503
+
+    # Placeholder secrets rejected as unconfigured -> 503
+    monkeypatch.setenv("LOOPGUARD_OPERATOR_TOKENS", '{"alice_admin":"replace-with-strong-operator-token"}')
+    monkeypatch.setenv("LOOPGUARD_APPROVAL_HMAC_SECRET", "replace-with-at-least-32-random-bytes")
+    assert client.get("/api/v1/health/ready").status_code == 503
+
+    # 2. Config present, model missing -> readiness 503, liveness 200
+    container = RuntimeServiceContainer(
+        runtime_db_path=tmp_path / "ready_rt.db",
+        billing_db_path=tmp_path / "ready_bill.db",
+        operator_tokens={"alice_admin": "strong-prod-tok"},
+        approval_hmac_secret="strong-prod-hmac-secret-1234",
+    )
+    configure_runtime_container(container)
+    try:
+        monkeypatch.setenv("LOOPGUARD_MODEL_PATH", str(tmp_path / "missing_model.joblib"))
+        r_no_model = client.get("/api/v1/health/ready")
+        assert r_no_model.status_code == 503
+        assert r_no_model.json()["model_artifact_present"] is False
+        assert client.get("/api/v1/health/live").status_code == 200
+        monkeypatch.delenv("LOOPGUARD_MODEL_PATH", raising=False)
+
+        # 3. Database unavailable -> readiness 503, liveness 200
+        orig_db = container.runtime_db_path
+        bad_dir = tmp_path / "dir_not_db"
+        bad_dir.mkdir()
+        container.runtime_db_path = str(bad_dir)
+        r_no_db = client.get("/api/v1/health/ready")
+        assert r_no_db.status_code == 503
+        assert r_no_db.json()["database_ready"] is False
+        assert client.get("/api/v1/health/live").status_code == 200
+        container.runtime_db_path = orig_db
+
+        # 4. Fully ready -> 200 OK
+        r_ok = client.get("/api/v1/health/ready")
+        assert r_ok.status_code == 200
+        assert r_ok.json()["ready"] is True
+        assert r_ok.json()["database_ready"] is True
+
+        # 5. NEW-06: Legacy unauthenticated demo routes blocked when LOOPGUARD_DISABLE_LEGACY_DEMO=1
+        monkeypatch.setenv("LOOPGUARD_DISABLE_LEGACY_DEMO", "1")
+        assert client.get("/scenarios").status_code == 403
+        assert client.post("/run", json={"scenario_family": "repeated_identical_calls", "seed": 100}).status_code == 403
+        assert client.get("/benchmark").status_code == 403
+        assert client.get("/health").status_code == 200
     finally:
         configure_runtime_container(None)

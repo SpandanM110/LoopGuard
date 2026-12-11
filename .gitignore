@@ -37,6 +37,7 @@ benchmarks/results/*.json
 !benchmarks/results/unseen_generalization.json
 !benchmarks/results/leave_family_out.json
 !benchmarks/results/leave_one_family_out.json
+!benchmarks/results/dataset_audit.json
 benchmarks/results/*.jsonl
 *.log
 

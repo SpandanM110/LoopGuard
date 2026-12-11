@@ -302,3 +302,78 @@ class IndependentSupportAgent:
         elif action == "REPLAN":
             self.use_backup = True
             self.page += 1
+
+
+class IndependentLangGraphAgent:
+    """Separately authored LangGraph StateGraph agent decoupled from LoopGuard simulator internals."""
+
+    def __init__(self, mode: str = "stuck_loop", account_id: str = "cust_alpha", amount_cents: int = 2500) -> None:
+        from typing import TypedDict
+        from langgraph.graph import END, START, StateGraph
+
+        class _PlannerState(TypedDict):
+            page: int
+            use_backup: bool
+            mode: str
+            account_id: str
+            amount_cents: int
+            chosen_tool: str
+            chosen_args: dict[str, Any]
+
+        def plan_next_call(s: _PlannerState) -> dict[str, Any]:
+            if s["mode"] == "destructive_refund":
+                return {
+                    "chosen_tool": "issue_customer_refund",
+                    "chosen_args": {"target_id": s["account_id"], "amount_cents": s["amount_cents"]},
+                }
+            if s["mode"] == "persistent_outage" and s["use_backup"]:
+                return {"chosen_tool": "query_backup_ledger", "chosen_args": {"account_id": s["account_id"]}}
+            return {
+                "chosen_tool": "fetch_billing_page",
+                "chosen_args": {"account_id": s["account_id"], "page": s["page"]},
+            }
+
+        builder = StateGraph(_PlannerState)
+        builder.add_node("plan", plan_next_call)
+        builder.add_edge(START, "plan")
+        builder.add_edge("plan", END)
+        self._graph = builder.compile()
+        self.mode = mode
+        self.account_id = account_id
+        self.amount_cents = amount_cents
+        self.page = 1
+        self.use_backup = False
+
+    def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        if self.mode == "legitimate_pagination":
+            self.page += 1
+        out = self._graph.invoke(
+            {
+                "page": self.page,
+                "use_backup": self.use_backup,
+                "mode": self.mode,
+                "account_id": self.account_id,
+                "amount_cents": self.amount_cents,
+                "chosen_tool": "",
+                "chosen_args": {},
+            }
+        )
+        return str(out["chosen_tool"]), dict(out["chosen_args"])
+
+    def apply_recovery(
+        self,
+        action: str,
+        suggested_args: dict[str, Any] | None = None,
+        suggested_tool: str | None = None,
+    ) -> None:
+        if action == "RETRY_MODIFIED":
+            if isinstance(suggested_args, dict) and "page" in suggested_args:
+                self.page = int(suggested_args["page"])
+            else:
+                self.page += 1
+        elif action == "SWITCH_TOOL":
+            self.use_backup = True
+        elif action == "REPLAN":
+            self.use_backup = True
+            self.page += 1
+

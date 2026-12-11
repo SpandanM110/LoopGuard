@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
+import urllib.request
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from examples.independent_agent import (
@@ -22,10 +26,20 @@ from loopguard.policy.model_policy import LearnedModelPolicy
 from loopguard.policy.rule_policy import RuleBasedPolicy
 from simulator.scenarios import SCENARIO_FAMILIES, generate_scenario
 
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    """Fail startup cleanly when LOOPGUARD_STRICT_STARTUP=1 and mandatory config/DB fail."""
+    if os.getenv("LOOPGUARD_STRICT_STARTUP", "0") == "1":
+        get_runtime_container()
+    yield
+
+
 app = FastAPI(
     title="LoopGuard Runtime API",
     version="1.0.0",
     description="Adaptive Runtime Recovery for AI Agents",
+    lifespan=_lifespan,
 )
 
 DEMO_PRESETS: dict[str, dict[str, Any]] = {
@@ -58,15 +72,30 @@ class RunRequest(BaseModel):
     policy_mode: Literal["unprotected", "rule_based", "adaptive_learned"] = "adaptive_learned"
 
 
+def _require_legacy_demo_enabled() -> None:
+    if os.getenv("LOOPGUARD_DISABLE_LEGACY_DEMO", "0") == "1":
+        raise HTTPException(
+            status_code=403,
+            detail="Legacy unauthenticated demo endpoints are disabled; use authenticated /api/v1/* endpoints.",
+        )
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
-    """Service health check."""
-    return {"status": "ok", "service": "loopguard"}
+    """Process liveness check (alive does not imply protected-runtime readiness)."""
+    return {"status": "ok", "liveness": "alive", "service": "loopguard"}
+
+
+@app.get("/api/v1/health/live")
+def api_liveness() -> dict[str, str]:
+    """Dedicated liveness probe returning 200 whenever the server process is responsive."""
+    return {"status": "ok", "liveness": "alive", "service": "loopguard"}
 
 
 @app.get("/scenarios")
 def list_scenarios() -> dict[str, Any]:
-    """List supported scenario families and the three demo presets."""
+    """List supported scenario families and the three demo presets (demo mode)."""
+    _require_legacy_demo_enabled()
     return {
         "scenario_families": list(SCENARIO_FAMILIES),
         "demo_presets": DEMO_PRESETS,
@@ -75,7 +104,8 @@ def list_scenarios() -> dict[str, Any]:
 
 @app.post("/run")
 def run_scenario(req: RunRequest) -> dict[str, Any]:
-    """Execute a scenario through LangGraph under the selected policy mode."""
+    """Execute a simulator scenario (demo mode only; disabled when LOOPGUARD_DISABLE_LEGACY_DEMO=1)."""
+    _require_legacy_demo_enabled()
     if req.scenario_family not in SCENARIO_FAMILIES:
         raise HTTPException(status_code=400, detail=f"Unknown scenario_family: {req.scenario_family}")
 
@@ -112,7 +142,8 @@ def run_scenario(req: RunRequest) -> dict[str, Any]:
 
 @app.get("/benchmark")
 def get_benchmark() -> dict[str, Any]:
-    """Return the saved P2 400-case benchmark and ablation results if available."""
+    """Return the saved P2 400-case benchmark and ablation results if available (demo mode)."""
+    _require_legacy_demo_enabled()
     bench_path = Path("benchmarks/results/p2_400_benchmark.json")
     ablation_path = Path("benchmarks/results/p2_ablations.json")
     return {
@@ -163,9 +194,11 @@ class RuntimeServiceContainer:
         approval_hmac_secret: str | bytes,
         approval_ttl_seconds: float = 300.0,
         policy_mode: Literal["rule_based", "adaptive_learned"] = "rule_based",
+        billing_service_url: str | None = None,
     ) -> None:
         self.runtime_db_path = str(runtime_db_path)
         self.billing_db_path = str(billing_db_path)
+        self.billing_service_url = (billing_service_url or os.getenv("LOOPGUARD_BILLING_SERVICE_URL", "").strip()) or None
         self.operator_tokens = dict(operator_tokens)
         self.billing_service = IndependentBillingService(self.billing_db_path)
         self.saver = SQLiteCheckpointSaver(self.runtime_db_path)
@@ -195,8 +228,46 @@ class RuntimeServiceContainer:
     def make_agent(self, *, mode: str, account_id: str, amount_cents: int) -> IndependentSupportAgent:
         return IndependentSupportAgent(mode=mode, account_id=account_id, amount_cents=amount_cents)
 
+    def make_executor(self):
+        if not self.billing_service_url:
+            return self.billing_service.execute
+        base_url = self.billing_service_url.rstrip("/")
+
+        def _http_exec(
+            tool_name: str,
+            args: dict[str, Any],
+            *,
+            idempotency_key: str | None = None,
+            fencing_token: int | None = None,
+        ) -> dict[str, Any]:
+            body = json.dumps(
+                {
+                    "tool_name": tool_name,
+                    "args": args,
+                    "idempotency_key": idempotency_key,
+                    "fencing_token": fencing_token,
+                }
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                f"{base_url}/tools/execute",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        return _http_exec
+
 
 _runtime_container: RuntimeServiceContainer | None = None
+
+_PLACEHOLDER_PREFIXES = ("replace-with-", "your_", "changeme")
+
+
+def _is_placeholder_secret(val: str) -> bool:
+    low = val.strip().lower()
+    return (not low) or any(low.startswith(p) for p in _PLACEHOLDER_PREFIXES)
 
 
 def configure_runtime_container(container: RuntimeServiceContainer | None) -> None:
@@ -213,10 +284,15 @@ def get_runtime_container() -> RuntimeServiceContainer:
 
     raw_tokens = os.getenv("LOOPGUARD_OPERATOR_TOKENS", "").strip()
     hmac_secret = os.getenv("LOOPGUARD_APPROVAL_HMAC_SECRET", "").strip()
-    if not raw_tokens or not hmac_secret:
+    if _is_placeholder_secret(raw_tokens) or _is_placeholder_secret(hmac_secret):
         raise HTTPException(
             status_code=503,
-            detail="Protected runtime requires LOOPGUARD_OPERATOR_TOKENS and LOOPGUARD_APPROVAL_HMAC_SECRET",
+            detail="Protected runtime requires non-placeholder LOOPGUARD_OPERATOR_TOKENS and LOOPGUARD_APPROVAL_HMAC_SECRET",
+        )
+    if len(hmac_secret.encode("utf-8")) < 16:
+        raise HTTPException(
+            status_code=503,
+            detail="LOOPGUARD_APPROVAL_HMAC_SECRET must be at least 16 bytes",
         )
     try:
         tokens = json.loads(raw_tokens)
@@ -224,6 +300,9 @@ def get_runtime_container() -> RuntimeServiceContainer:
         raise HTTPException(status_code=503, detail=f"Invalid LOOPGUARD_OPERATOR_TOKENS config: {exc}") from exc
     if not isinstance(tokens, dict) or not tokens:
         raise HTTPException(status_code=503, detail="LOOPGUARD_OPERATOR_TOKENS must be a non-empty JSON object")
+    for op_id, tok in tokens.items():
+        if not str(op_id).strip() or _is_placeholder_secret(str(tok)):
+            raise HTTPException(status_code=503, detail="Operator credentials must be non-placeholder")
 
     rt_db = os.getenv("LOOPGUARD_RUNTIME_DB", "data/runtime_api.db")
     svc_db = os.getenv("LOOPGUARD_BILLING_DB", "data/billing_service.db")
@@ -303,18 +382,63 @@ def _serialize_runtime_result(task_id: str, res: Any, container: RuntimeServiceC
     }
 
 
-@app.get("/api/v1/health/detailed")
-def detailed_health() -> dict[str, Any]:
-    """Observable health status including model artifact availability and runtime DB status."""
-    model_ok = Path("models/loopguard_policy_v1.joblib").exists()
-    runtime_configured = _runtime_container is not None or bool(
-        os.getenv("LOOPGUARD_OPERATOR_TOKENS") and os.getenv("LOOPGUARD_APPROVAL_HMAC_SECRET")
-    )
-    return {
-        "status": "ok" if model_ok else "degraded",
+def _evaluate_readiness() -> tuple[bool, dict[str, Any]]:
+    """Verify mandatory readiness: model artifact, protected runtime credentials, and SQLite DB connectivity."""
+    model_path = Path(os.getenv("LOOPGUARD_MODEL_PATH", "models/loopguard_policy_v1.joblib"))
+    model_ok = model_path.exists()
+    runtime_ok = False
+    db_ok = False
+    errors: list[str] = []
+
+    if not model_ok:
+        errors.append("model_artifact_missing")
+
+    try:
+        container = get_runtime_container()
+        runtime_ok = True
+        try:
+            with sqlite3.connect(container.runtime_db_path, timeout=5.0) as c1:
+                c1.execute("SELECT 1").fetchone()
+            with sqlite3.connect(container.billing_db_path, timeout=5.0) as c2:
+                c2.execute("SELECT 1").fetchone()
+            db_ok = True
+        except Exception:
+            errors.append("database_unavailable")
+    except HTTPException as exc:
+        errors.append(f"protected_runtime_unconfigured: {exc.detail}")
+    except Exception:
+        errors.append("protected_runtime_error")
+
+    ready = model_ok and runtime_ok and db_ok
+    payload = {
+        "status": "ok" if ready else "not_ready",
+        "ready": ready,
+        "liveness": "ok",
         "model_artifact_present": model_ok,
-        "protected_runtime_configured": runtime_configured,
+        "protected_runtime_configured": runtime_ok,
+        "database_ready": db_ok,
+        "checks": {
+            "model_artifact": model_ok,
+            "protected_runtime": runtime_ok,
+            "database": db_ok,
+        },
+        "errors": errors,
     }
+    return ready, payload
+
+
+@app.get("/api/v1/health/ready")
+def api_readiness() -> JSONResponse:
+    """Readiness probe returning 200 only when all mandatory runtime dependencies are valid."""
+    ready, payload = _evaluate_readiness()
+    return JSONResponse(status_code=200 if ready else 503, content=payload)
+
+
+@app.get("/api/v1/health/detailed")
+def detailed_health() -> JSONResponse:
+    """Detailed readiness status returning HTTP 503 if any mandatory runtime dependency is missing/unavailable."""
+    ready, payload = _evaluate_readiness()
+    return JSONResponse(status_code=200 if ready else 503, content=payload)
 
 
 @app.post("/api/v1/tasks/execute")
@@ -340,7 +464,7 @@ def execute_independent_task(
             task_id=req.task_id,
             task=req.task,
             agent=agent,
-            tool_executor=container.billing_service.execute,
+            tool_executor=container.make_executor(),
             initial_tool=init_tool,
             initial_args=init_args,
             available_actions=available,
@@ -391,7 +515,7 @@ def resume_approval_endpoint(
             task_id,
             req.approved,
             agent=agent,
-            tool_executor=container.billing_service.execute,
+            tool_executor=container.make_executor(),
             lease_seconds=req.lease_seconds,
             actor=operator,
             operator_token=x_operator_token,
@@ -409,6 +533,50 @@ def resume_approval_endpoint(
     payload = _serialize_runtime_result(task_id, res, container)
     payload["reviewed_by"] = operator
     return payload
+
+
+class ReconcileRequest(BaseModel):
+    fingerprint: str = Field(min_length=8)
+    succeeded: bool
+
+
+@app.get("/api/v1/tasks/{task_id}/status")
+def get_task_status(
+    task_id: str,
+    _operator: str = Depends(require_operator_auth),
+    container: RuntimeServiceContainer = Depends(get_runtime_container),
+) -> dict[str, Any]:
+    """Retrieve persisted task approval, fencing, and kill-switch status."""
+    pending = container.saver.load_session(task_id)
+    fencing_gen = container.saver.get_fencing_generation(task_id)
+    ks = container.runner.get_active_kill_switch(task_id)
+    return {
+        "task_id": task_id,
+        "pending_session": pending is not None,
+        "approval_status": pending.get("approval_status") if isinstance(pending, dict) else "NONE",
+        "fencing_generation": fencing_gen,
+        "kill_switch": ks,
+    }
+
+
+@app.post("/api/v1/reconcile")
+def api_reconcile_in_doubt(
+    req: ReconcileRequest,
+    operator: str = Depends(require_operator_auth),
+    container: RuntimeServiceContainer = Depends(get_runtime_container),
+) -> dict[str, Any]:
+    """Explicitly reconcile an IN_DOUBT execution state after verifying downstream state."""
+    changed = container.runner.idempotency_store.reconcile(req.fingerprint, succeeded=req.succeeded)
+    if not changed:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Fingerprint '{req.fingerprint}' is not currently in IN_DOUBT state",
+        )
+    return {
+        "fingerprint": req.fingerprint,
+        "state": container.runner.idempotency_store.get_state(req.fingerprint),
+        "reconciled_by": operator,
+    }
 
 
 @app.post("/api/v1/kill-switch")

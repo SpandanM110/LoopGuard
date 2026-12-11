@@ -26,6 +26,19 @@
 - **E3 Adaption AutoScientist SFT (`Qwen/Qwen3.5-2B`):**
   - Completed `3/3` iterations (`status: succeeded`, `best_win_rate: 0.564`; separate AutoScientist training metric, not held-out accuracy).
 
+## Re-Run 480-Task Benchmark, Paired Comparisons & Dataset Leakage Audit (`BM-01`–`BM-09` / `AI-06`)
+
+- **Command:** `python -m loopguard.evaluation.ablation --cases-per-family 40 --start-seed 100`
+- **Artifacts:** [`benchmarks/results/p2_400_benchmark.json`](benchmarks/results/p2_400_benchmark.json), [`benchmarks/results/p2_ablations.json`](benchmarks/results/p2_ablations.json), [`benchmarks/results/unseen_generalization.json`](benchmarks/results/unseen_generalization.json), [`benchmarks/results/leave_family_out.json`](benchmarks/results/leave_family_out.json), [`benchmarks/results/dataset_audit.json`](benchmarks/results/dataset_audit.json)
+- **Known 480-Task Benchmark (`12` families × `40` matched seeds `100`–`139`):**
+  - `unprotected`: `41.67%` TCR (`95%` Wilson `[37.34%, 46.13%]`, cluster-bootstrap `[16.67%, 66.67%]`) | `2,580` wasted calls (`mean 5.38`, `95% CI [4.97, 5.77]`)
+  - `rule_based`: `83.33%` TCR (`95%` Wilson `[79.74%, 86.40%]`, cluster-bootstrap `[58.33%, 100.00%]`) | `80.95%` RSR | `12.50%` FIR | `860` wasted calls (`66.67%` WCR, `mean 1.79`)
+  - `rule_imitation`: `83.33%` TCR | `45.95%` RSR | `12.50%` FIR | `1,220` wasted calls (`52.71%` WCR)
+  - `outcome_supervised`: **`100.00%` TCR** (`95%` Wilson `[99.21%, 100.00%]`, cluster-bootstrap `[100.00%, 100.00%]`) | **`100.00%` RSR** | **`0.00%` FIR** | **`420` wasted calls (`83.72%` WCR, `mean 0.88`)**
+  - **Paired difference (`outcome_supervised` vs `rule_based`):** `+16.67` pp (`400` both pass, `80` only `outcome_supervised` passes, `0` only `rule_based` passes).
+- **Unseen 40-Task Tool-Schema Suite:** `unprotected=50%`, `rule_based=50%` (`100` wasted), `rule_imitation=25%` (`200` wasted), `outcome_supervised=50%` (`170` wasted), `0` false interventions.
+- **Counterfactual Dataset Disjointness Audit (`dataset_audit.json`):** `0` `train/val` group overlap, `0` `train/test` group overlap, `0` `val/test` group overlap, `0` `train/test` task-text overlap, and `0` overlap with benchmark seeds `100`–`139`.
+
 ### E4: Leave-One-Family-Out (12 Families), Feature Ablation & Root-Cause Diagnosis of 0/82
 
 - **Command:** `python -m training.evaluate_generalization` -> [`benchmarks/results/leave_one_family_out.json`](benchmarks/results/leave_one_family_out.json)

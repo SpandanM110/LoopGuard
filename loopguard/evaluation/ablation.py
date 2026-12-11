@@ -6,7 +6,9 @@ import argparse
 import hashlib
 import json
 import math
+import subprocess
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -35,6 +37,74 @@ def _sha256_file(path: str | Path) -> str | None:
     if not p.exists():
         return None
     return hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+
+
+def _git_head_sha() -> str:
+    try:
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
+    except Exception:
+        return "unknown"
+
+
+def _bootstrap_mean_ci_95(values: list[float], n_boot: int = 1000, seed: int = 42) -> dict[str, float]:
+    if not values:
+        return {"mean": 0.0, "ci95_low": 0.0, "ci95_high": 0.0}
+    arr = np.array(values, dtype=float)
+    rng = np.random.default_rng(seed)
+    means = [float(np.mean(rng.choice(arr, size=len(arr), replace=True))) for _ in range(n_boot)]
+    low, high = np.percentile(means, [2.5, 97.5])
+    return {"mean": round(float(np.mean(arr)), 2), "ci95_low": round(float(low), 2), "ci95_high": round(float(high), 2)}
+
+
+def audit_dataset_leakage(
+    data_dir: str | Path = "data",
+    output_path: str | Path = "benchmarks/results/dataset_audit.json",
+    eval_seed_range: tuple[int, int] = (100, 139),
+) -> dict[str, Any]:
+    """Audit counterfactual dataset split isolation, family/label balance, and eval-seed separation (AI-06/BM-07)."""
+    base = Path(data_dir)
+    splits: dict[str, list[dict[str, Any]]] = {}
+    split_groups: dict[str, set[str]] = {}
+    task_texts: dict[str, set[str]] = {}
+    split_stats: dict[str, Any] = {}
+
+    for split in ("train", "validation", "test"):
+        path = base / f"{split}.jsonl"
+        recs = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()] if path.exists() else []
+        splits[split] = recs
+        split_groups[split] = {str(r.get("split_group", "")) for r in recs}
+        task_texts[split] = {str(r.get("task", "")) for r in recs}
+        split_stats[split] = {
+            "count": len(recs),
+            "unique_groups": len(split_groups[split]),
+            "action_distribution": dict(Counter(str(r.get("target_action")) for r in recs)),
+            "family_distribution": dict(Counter(str(r.get("scenario_family")) for r in recs)),
+            "label_sources": dict(Counter(str(r.get("label_source")) for r in recs)),
+        }
+
+    eval_groups = {f"seed_{s:03d}" for s in range(eval_seed_range[0], eval_seed_range[1] + 1)}
+    train_eval_overlap = sorted((split_groups["train"] | split_groups["validation"]) & eval_groups)
+    payload = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "git_commit": _git_head_sha(),
+        "splits": split_stats,
+        "disjointness_checks": {
+            "train_val_group_overlap": len(split_groups["train"] & split_groups["validation"]),
+            "train_test_group_overlap": len(split_groups["train"] & split_groups["test"]),
+            "val_test_group_overlap": len(split_groups["validation"] & split_groups["test"]),
+            "train_test_task_text_overlap": len(task_texts["train"] & task_texts["test"]),
+            "benchmark_seed_overlap_count": len(train_eval_overlap),
+            "benchmark_seed_overlap_groups": train_eval_overlap,
+        },
+        "limitations": (
+            "Dataset records originate from simulator counterfactual rollouts; "
+            "ASK_HUMAN appears primarily in high_risk_ambiguity and REPLAN primarily in multi_tool_cascading_failure."
+        ),
+    }
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return payload
 
 
 def _cluster_bootstrap_ci_95(
@@ -186,13 +256,23 @@ def run_benchmark_comparison(
         ).model_dump(),
     }
 
-    # 95% Wilson score + cluster-aware bootstrap CIs for TCR
+    # 95% Wilson score + cluster-aware bootstrap CIs for TCR and wasted calls + ASK_HUMAN rate (BM-05/BM-08)
     ci_stats: dict[str, Any] = {}
+    extended_rates: dict[str, Any] = {}
     for name, res_list in results_map.items():
         comp = sum(1 for r in res_list if r.trajectory.completed)
+        rec_opps = sum(len(r.outcomes) for r in res_list)
+        ask_human_cnt = sum(1 for r in res_list for iv in r.trajectory.interventions if iv.get("action") == "ASK_HUMAN")
+        wasted_per_task = [float(r.wasted_calls) for r in res_list]
         ci_stats[name] = {
             "tcr_wilson_95": _wilson_ci_95(comp, len(res_list)),
             "tcr_cluster_bootstrap_95": _cluster_bootstrap_ci_95(res_list),
+            "total_wasted_mean_ci_95": _bootstrap_mean_ci_95(wasted_per_task),
+        }
+        extended_rates[name] = {
+            "total_interventions": rec_opps,
+            "ask_human_interventions": ask_human_cnt,
+            "ask_human_rate_pct": round(ask_human_cnt / max(1, len(res_list)) * 100.0, 2),
         }
     paired_comparison = _paired_tcr_diff(results_map["outcome_supervised"], results_map["rule_based"])
 
@@ -234,14 +314,17 @@ def run_benchmark_comparison(
         "cases_per_family": cases_per_family,
         "seed_range": [start_seed, start_seed + cases_per_family - 1],
         "reproducibility": {
+            "git_commit": _git_head_sha(),
             "outcome_model_sha256": _sha256_file("models/loopguard_policy_v1.joblib"),
             "imitation_model_sha256": _sha256_file("models/loopguard_rule_imitation_v1.joblib"),
             "train_dataset_sha256": _sha256_file("data/train.jsonl"),
+            "validation_dataset_sha256": _sha256_file("data/validation.jsonl"),
             "test_dataset_sha256": _sha256_file("data/test.jsonl"),
             "command": f"python -m loopguard.evaluation.ablation --cases-per-family {cases_per_family} --start-seed {start_seed}",
         },
         "runtimes_sec": runtimes,
         "confidence_intervals_95": ci_stats,
+        "extended_rates": extended_rates,
         "paired_comparison_outcome_vs_rule": paired_comparison,
         "configurations": configs,
         "unseen_generalization": unseen_summary,
@@ -380,6 +463,7 @@ def main() -> None:
     bench = run_benchmark_comparison(cases_per_family=args.cases_per_family, start_seed=args.start_seed)
     ab = run_ablation_studies()
     lfo = run_leave_two_families_out()
+    ds_audit = audit_dataset_leakage(eval_seed_range=(args.start_seed, args.start_seed + args.cases_per_family - 1))
 
     print(f"=== LoopGuard Benchmark ({bench['total_tasks']} tasks, {bench['scenario_families']} families) ===")
     for name, m in bench["configurations"].items():
@@ -400,6 +484,8 @@ def main() -> None:
     print(json.dumps(ab["studies"], indent=2))
     print("\n=== Leave-Two-Families-Out Cross-Family Evaluation ===")
     print(json.dumps(lfo, indent=2))
+    print("\n=== Counterfactual Dataset Leakage & Balance Audit ===")
+    print(json.dumps(ds_audit["disjointness_checks"], indent=2))
 
 
 if __name__ == "__main__":

@@ -65,14 +65,25 @@ class LearnedModelPolicy(RecoveryPolicy):
         self.fallback_policy: RecoveryPolicy = fallback_policy or RuleBasedPolicy()
         self.model_version = "1.2.0"
         meta_sha256: str | None = None
-        meta_path = self.model_path.parent / "model_metadata.json"
+        candidates = [
+            self.model_path.parent / f"{self.model_path.stem}_metadata.json",
+            self.model_path.parent / f"{self.model_path.stem.removeprefix('loopguard_').removesuffix('_v1')}_metadata.json",
+            self.model_path.parent / "model_metadata.json",
+        ]
+        meta_path = next((p for p in candidates if p.exists()), self.model_path.parent / "model_metadata.json")
         if meta_path.exists():
             try:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
                 if not isinstance(meta, dict):
                     raise ValueError("Metadata JSON must be an object")
-                self.model_version = str(meta.get("model_version", self.model_version))
-                meta_sha256 = meta.get("artifact_sha256")
+                meta_artifact = meta.get("artifact_path")
+                same_artifact = (
+                    meta_artifact is None
+                    or Path(str(meta_artifact).replace("\\", "/")).name == self.model_path.name
+                )
+                if same_artifact:
+                    self.model_version = str(meta.get("model_version", self.model_version))
+                    meta_sha256 = meta.get("artifact_sha256")
             except Exception as exc:
                 if verify_integrity:
                     raise ValueError(f"Invalid model metadata at {meta_path}: {exc}") from exc
