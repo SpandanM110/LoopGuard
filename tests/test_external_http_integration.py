@@ -72,7 +72,6 @@ def test_real_subprocess_api_restart_and_separate_http_billing_service(tmp_path:
     api_env = {
         **base_env,
         "LOOPGUARD_RUNTIME_DB": str(rt_db),
-        "LOOPGUARD_BILLING_DB": str(bill_db),
         "LOOPGUARD_BILLING_SERVICE_URL": f"http://127.0.0.1:{p_bill}",
         "LOOPGUARD_OPERATOR_TOKENS": '{"alice_admin":"subproc-tok-999"}',
         "LOOPGUARD_APPROVAL_HMAC_SECRET": "subproc-hmac-secret-0123456789",
@@ -173,6 +172,39 @@ def test_real_subprocess_api_restart_and_separate_http_billing_service(tmp_path:
         with sqlite3.connect(bill_db) as conn:
             rows = conn.execute("SELECT resource_id, amount_cents, fencing_generation FROM refunds").fetchall()
             assert rows == [("cust_http_srv", 4900, 1)]
+
+        # 4. Persistent primary outage over real HTTP switches to backup ledger
+        out_code, out_body = _http_json(
+            "POST",
+            f"http://127.0.0.1:{p_api2}/api/v1/tasks/execute",
+            payload={
+                "task_id": "http_outage_1",
+                "task": "Fallback lookup",
+                "mode": "persistent_outage",
+                "account_id": "cust_alpha",
+                "max_budget": 6,
+            },
+            headers=headers,
+        )
+        assert out_code == 200
+        assert out_body["completed"] is True
+        assert any(iv.get("action") == "SWITCH_TOOL" for iv in out_body["interventions"])
+
+        # 5. NEW-07: Shutting down remote billing HTTP service flips API readiness to 503 while liveness stays 200
+        proc_bill.terminate()
+        proc_bill.wait(timeout=10.0)
+        proc_bill = None
+
+        live_code, _ = _http_json("GET", f"http://127.0.0.1:{p_api2}/api/v1/health/live")
+        assert live_code == 200
+        rdy_code, rdy_body = _http_json("GET", f"http://127.0.0.1:{p_api2}/api/v1/health/ready")
+        assert rdy_code == 503
+        assert rdy_body["ready"] is False
+        assert rdy_body["remote_billing_required"] is True
+        assert rdy_body["remote_billing_ready"] is False
+        assert "remote_billing_unavailable" in rdy_body["errors"]
+        det_code, _ = _http_json("GET", f"http://127.0.0.1:{p_api2}/api/v1/health/detailed")
+        assert det_code == 503
     finally:
         for p in (proc_api2, proc_api, proc_bill):
             if p is not None and p.poll() is None:

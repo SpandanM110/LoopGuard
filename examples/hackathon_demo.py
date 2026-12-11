@@ -69,7 +69,6 @@ def run_demo() -> None:
         api_env = {
             **base_env,
             "LOOPGUARD_RUNTIME_DB": str(rt_db),
-            "LOOPGUARD_BILLING_DB": str(bill_db),
             "LOOPGUARD_BILLING_SERVICE_URL": f"http://127.0.0.1:{p_bill}",
             "LOOPGUARD_OPERATOR_TOKENS": '{"alice_admin":"demo-op-token"}',
             "LOOPGUARD_APPROVAL_HMAC_SECRET": "demo-approval-hmac-secret-0123456",
@@ -135,8 +134,8 @@ def run_demo() -> None:
                 {"approved": True, "mode": "destructive_refund", "account_id": "cust_demo", "amount_cents": 4500},
                 headers,
             )
-            with sqlite3.connect(bill_db) as conn:
-                rows = conn.execute("SELECT resource_id, amount_cents, fencing_generation FROM refunds").fetchall()
+            with urllib.request.urlopen(f"http://127.0.0.1:{p_bill}/refunds/cust_demo", timeout=5.0) as r_ref:
+                rows = json.loads(r_ref.read().decode("utf-8"))["refunds"]
             print(f"[Stage 6] Restarted server approved -> completed={resumed['completed']}, downstream_refunds={rows}")
 
             stale = IndependentBillingService(bill_db).execute(

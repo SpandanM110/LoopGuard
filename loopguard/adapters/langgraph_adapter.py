@@ -17,7 +17,11 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from loopguard.adapters.durable_checkpoint import SQLiteCheckpointSaver, parse_persisted_expiry
+from loopguard.adapters.durable_checkpoint import (
+    SQLiteCheckpointSaver,
+    parse_persisted_expiry,
+    redact_audit_payload,
+)
 from loopguard.controller.recovery import (
     InMemoryIdempotencyStore,
     SQLiteIdempotencyStore,
@@ -280,6 +284,55 @@ class LoopGuardLangGraphRunner:
         self._session_lock = threading.Lock()
         self._kill_switches: dict[str, dict[str, Any]] = {}
 
+    def _emit_audit(
+        self,
+        task_id: str,
+        event_name: str,
+        *,
+        controller: SafetyController | None = None,
+        **fields: Any,
+    ) -> dict[str, Any]:
+        """Record a redacted ordered audit event in controller memory and durable SQLite."""
+        raw_entry: dict[str, Any] = {
+            "ts": time.time(),
+            "task_id": task_id,
+            "event": event_name,
+            **fields,
+        }
+        entry = redact_audit_payload(raw_entry)
+        if controller is not None:
+            controller.audit_log.append(entry)
+        if isinstance(self._checkpointer, SQLiteCheckpointSaver):
+            self._checkpointer.append_audit_event(task_id, entry)
+        return entry
+
+    def get_task_audit_log(self, task_id: str) -> list[dict[str, Any]]:
+        """Return durable ordered audit events for task_id when backed by SQLite."""
+        if isinstance(self._checkpointer, SQLiteCheckpointSaver):
+            return self._checkpointer.get_audit_log(task_id)
+        return []
+
+    def reconcile_tool_execution(
+        self,
+        task_id: str,
+        fingerprint: str,
+        *,
+        succeeded: bool,
+        actor: str = "operator",
+    ) -> bool:
+        """Explicitly reconcile an IN_DOUBT execution and persist an ordered audit record."""
+        changed = self.idempotency_store.reconcile(fingerprint, succeeded=succeeded)
+        if changed:
+            self._emit_audit(
+                task_id,
+                "in_doubt_reconciled",
+                actor=actor,
+                fingerprint=fingerprint,
+                succeeded=succeeded,
+                resulting_state=self.idempotency_store.get_state(fingerprint),
+            )
+        return changed
+
     def activate_kill_switch(
         self, reason: str, actor: str = "operator", scope: str = "global"
     ) -> dict[str, Any]:
@@ -296,14 +349,18 @@ class LoopGuardLangGraphRunner:
             }
         with self._session_lock:
             self._kill_switches[scope] = info
+        audit_tid = scope[5:] if scope.startswith("task:") else "__global__"
+        self._emit_audit(audit_tid, "operator_kill_switch_activated", scope=scope, actor=actor, reason=reason)
         return info
 
-    def deactivate_kill_switch(self, scope: str = "global") -> None:
+    def deactivate_kill_switch(self, scope: str = "global", actor: str = "operator") -> None:
         """Clear an operator kill switch."""
         if isinstance(self._checkpointer, SQLiteCheckpointSaver):
             self._checkpointer.deactivate_kill_switch(scope=scope)
         with self._session_lock:
             self._kill_switches.pop(scope, None)
+        audit_tid = scope[5:] if scope.startswith("task:") else "__global__"
+        self._emit_audit(audit_tid, "operator_kill_switch_deactivated", scope=scope, actor=actor)
 
     def get_active_kill_switch(self, task_id: str | None = None) -> dict[str, Any] | None:
         """Return active kill switch metadata for global or task scope, if any."""
@@ -368,14 +425,14 @@ class LoopGuardLangGraphRunner:
             # -1. Operator kill switch (independent of agent or policy)
             ks = self.get_active_kill_switch(task_id)
             if ks is not None:
-                controller.audit_log.append(
-                    {
-                        "event": "operator_kill_switch_triggered",
-                        "reason": ks["reason"],
-                        "actor": ks["actor"],
-                        "activated_at": ks["activated_at"],
-                        "blocked_tool": tool_name,
-                    }
+                self._emit_audit(
+                    task_id,
+                    "operator_kill_switch_triggered",
+                    controller=controller,
+                    reason=ks["reason"],
+                    actor=ks["actor"],
+                    activated_at=ks["activated_at"],
+                    blocked_tool=tool_name,
                 )
                 recorder.mark_terminated("killed_by_operator", completed=False)
                 return {
@@ -387,6 +444,7 @@ class LoopGuardLangGraphRunner:
 
             # 0. Verify & renew lease ownership at execution boundary when resuming a durable session
             if not _verify_and_renew_lease():
+                self._emit_audit(task_id, "lease_renewal_failed", controller=controller, tool=tool_name)
                 recorder.mark_terminated("blocked_stale_lease", completed=False)
                 return {
                     "pre_check_route": "stop",
@@ -397,6 +455,7 @@ class LoopGuardLangGraphRunner:
 
             # 1. Fail-closed authorization BEFORE calling tool_executor
             if not controller.is_tool_authorized(tool_name):
+                self._emit_audit(task_id, "tool_blocked_unauthorized", controller=controller, tool=tool_name)
                 recorder.mark_terminated(f"blocked_unauthorized_tool: {tool_name}", completed=False)
                 return {
                     "pre_check_route": "stop",
@@ -408,12 +467,12 @@ class LoopGuardLangGraphRunner:
             # 1b. Normalize & validate tool arguments BEFORE approval binding, idempotency, or execution
             args_ok, args, args_err = controller.normalize_and_validate_tool_arguments(tool_name, raw_args)
             if not args_ok:
-                controller.audit_log.append(
-                    {
-                        "event": "blocked_invalid_arguments",
-                        "tool": tool_name,
-                        "error": args_err,
-                    }
+                self._emit_audit(
+                    task_id,
+                    "blocked_invalid_arguments",
+                    controller=controller,
+                    tool=tool_name,
+                    error=args_err,
                 )
                 recorder.mark_terminated(f"blocked_invalid_arguments: {args_err}", completed=False)
                 return {
@@ -432,6 +491,7 @@ class LoopGuardLangGraphRunner:
                     state_fp = state.get("approved_call_fingerprint")
                     state_tool = state.get("approved_tool")
                     if not isinstance(state_fp, str) or not state_fp.strip():
+                        self._emit_audit(task_id, "approval_rejected_mismatch", controller=controller, tool=tool_name, reason="missing_fingerprint")
                         recorder.mark_terminated("blocked_approval_mismatch", completed=False)
                         return {
                             "pre_check_route": "stop",
@@ -440,6 +500,7 @@ class LoopGuardLangGraphRunner:
                             "messages": [{"role": "system", "content": "Missing or empty approval call fingerprint"}],
                         }
                     if not isinstance(state_tool, str) or not state_tool.strip():
+                        self._emit_audit(task_id, "approval_rejected_mismatch", controller=controller, tool=tool_name, reason="missing_tool")
                         recorder.mark_terminated("blocked_approval_mismatch", completed=False)
                         return {
                             "pre_check_route": "stop",
@@ -450,13 +511,7 @@ class LoopGuardLangGraphRunner:
                 exp_ok, exp = parse_persisted_expiry(state.get("approval_expires_at"))
                 resume_dl_ok, resume_dl = parse_persisted_expiry(state.get("approval_resume_deadline_at"))
                 if not exp_ok or not resume_dl_ok:
-                    controller.audit_log.append(
-                        {
-                            "event": "approval_rejected_malformed_expiry",
-                            "task_id": task_id,
-                            "tool": tool_name,
-                        }
-                    )
+                    self._emit_audit(task_id, "approval_rejected_malformed_expiry", controller=controller, tool=tool_name)
                     recorder.mark_terminated("blocked_approval_mismatch", completed=False)
                     return {
                         "pre_check_route": "stop",
@@ -471,13 +526,7 @@ class LoopGuardLangGraphRunner:
                     or (isinstance(p_meta_for_exp, dict) and p_meta_for_exp.get("require_approval_expiry"))
                 )
                 if interrupt_enabled and mandatory_exp and exp is None:
-                    controller.audit_log.append(
-                        {
-                            "event": "approval_rejected_missing_expiry",
-                            "task_id": task_id,
-                            "tool": tool_name,
-                        }
-                    )
+                    self._emit_audit(task_id, "approval_rejected_missing_expiry", controller=controller, tool=tool_name)
                     recorder.mark_terminated("blocked_approval_mismatch", completed=False)
                     return {
                         "pre_check_route": "stop",
@@ -487,6 +536,7 @@ class LoopGuardLangGraphRunner:
                     }
                 now_ts = time.time()
                 if (exp is not None and now_ts > exp) or (resume_dl is not None and now_ts > resume_dl):
+                    self._emit_audit(task_id, "approval_rejected_expired", controller=controller, tool=tool_name)
                     recorder.mark_terminated("blocked_approval_expired", completed=False)
                     return {
                         "pre_check_route": "stop",
@@ -500,6 +550,7 @@ class LoopGuardLangGraphRunner:
                     or (state.get("approved_call_fingerprint") is not None and fp != state.get("approved_call_fingerprint"))
                     or (state.get("approved_target") is not None and target != state.get("approved_target"))
                 ):
+                    self._emit_audit(task_id, "approval_rejected_mismatch", controller=controller, tool=tool_name, target=target, reason="action_target_args_mismatch")
                     recorder.mark_terminated("blocked_approval_mismatch", completed=False)
                     return {
                         "pre_check_route": "stop",
@@ -512,6 +563,7 @@ class LoopGuardLangGraphRunner:
                     if p_meta is None:
                         p_meta = self._checkpointer.load_session(task_id)
                     if not isinstance(p_meta, dict):
+                        self._emit_audit(task_id, "approval_rejected_mismatch", controller=controller, tool=tool_name, reason="missing_persisted_metadata")
                         recorder.mark_terminated("blocked_approval_mismatch", completed=False)
                         return {
                             "pre_check_route": "stop",
@@ -521,13 +573,7 @@ class LoopGuardLangGraphRunner:
                         }
                     p_exp_ok, p_exp = parse_persisted_expiry(p_meta.get("approval_expires_at"))
                     if not p_exp_ok:
-                        controller.audit_log.append(
-                            {
-                                "event": "approval_rejected_malformed_expiry",
-                                "task_id": task_id,
-                                "tool": tool_name,
-                            }
-                        )
+                        self._emit_audit(task_id, "approval_rejected_malformed_expiry", controller=controller, tool=tool_name)
                         recorder.mark_terminated("blocked_approval_mismatch", completed=False)
                         return {
                             "pre_check_route": "stop",
@@ -536,13 +582,7 @@ class LoopGuardLangGraphRunner:
                             "messages": [{"role": "system", "content": "Malformed persisted approval expiry timestamp"}],
                         }
                     if bool(self.require_approval_expiry or p_meta.get("require_approval_expiry")) and p_exp is None:
-                        controller.audit_log.append(
-                            {
-                                "event": "approval_rejected_missing_expiry",
-                                "task_id": task_id,
-                                "tool": tool_name,
-                            }
-                        )
+                        self._emit_audit(task_id, "approval_rejected_missing_expiry", controller=controller, tool=tool_name)
                         recorder.mark_terminated("blocked_approval_mismatch", completed=False)
                         return {
                             "pre_check_route": "stop",
@@ -551,6 +591,7 @@ class LoopGuardLangGraphRunner:
                             "messages": [{"role": "system", "content": "Missing mandatory persisted approval expiry"}],
                         }
                     if p_exp is not None and time.time() > p_exp:
+                        self._emit_audit(task_id, "approval_rejected_expired", controller=controller, tool=tool_name)
                         recorder.mark_terminated("blocked_approval_expired", completed=False)
                         return {
                             "pre_check_route": "stop",
@@ -569,6 +610,7 @@ class LoopGuardLangGraphRunner:
                         or p_tool != tool_name
                         or (p_target is not None and p_target != target)
                     ):
+                        self._emit_audit(task_id, "approval_rejected_mismatch", controller=controller, tool=tool_name, reason="persisted_mismatch")
                         recorder.mark_terminated("blocked_approval_mismatch", completed=False)
                         return {
                             "pre_check_route": "stop",
@@ -585,13 +627,7 @@ class LoopGuardLangGraphRunner:
                 has_persisted_sig = bool(isinstance(p_sig_meta, dict) and p_sig_meta.get("approval_hmac"))
                 if (self.approval_hmac_secret is not None or has_state_sig or has_persisted_sig) and interrupt_enabled:
                     if self.approval_hmac_secret is None:
-                        controller.audit_log.append(
-                            {
-                                "event": "approval_rejected_missing_hmac_secret",
-                                "task_id": task_id,
-                                "tool": tool_name,
-                            }
-                        )
+                        self._emit_audit(task_id, "approval_rejected_missing_hmac_secret", controller=controller, tool=tool_name)
                         recorder.mark_terminated("blocked_approval_mismatch", completed=False)
                         return {
                             "pre_check_route": "stop",
@@ -609,6 +645,7 @@ class LoopGuardLangGraphRunner:
                         or not isinstance(s_mac, str)
                         or not s_mac
                     ):
+                        self._emit_audit(task_id, "approval_rejected_hmac", controller=controller, tool=tool_name, reason="missing_hmac_fields")
                         recorder.mark_terminated("blocked_approval_mismatch", completed=False)
                         return {
                             "pre_check_route": "stop",
@@ -626,6 +663,7 @@ class LoopGuardLangGraphRunner:
                         expires_at=state.get("approval_expires_at"),
                     )
                     if not hmac.compare_digest(s_mac, expected_mac):
+                        self._emit_audit(task_id, "approval_rejected_hmac", controller=controller, tool=tool_name, reason="invalid_state_hmac")
                         recorder.mark_terminated("blocked_approval_mismatch", completed=False)
                         return {
                             "pre_check_route": "stop",
@@ -644,6 +682,7 @@ class LoopGuardLangGraphRunner:
                             or not isinstance(p_mac, str)
                             or not hmac.compare_digest(p_mac, expected_mac)
                         ):
+                            self._emit_audit(task_id, "approval_rejected_hmac", controller=controller, tool=tool_name, reason="persisted_hmac_mismatch")
                             recorder.mark_terminated("blocked_approval_mismatch", completed=False)
                             return {
                                 "pre_check_route": "stop",
@@ -671,6 +710,15 @@ class LoopGuardLangGraphRunner:
                     if self.approval_hmac_secret is not None
                     else None
                 )
+                self._emit_audit(
+                    task_id,
+                    "approval_requested",
+                    controller=controller,
+                    tool=tool_name,
+                    target=target,
+                    request_id=req_id,
+                    expires_at=exp_at,
+                )
                 return {
                     "pre_check_route": "ask_human",
                     "recovery_action": "ASK_HUMAN",
@@ -686,6 +734,7 @@ class LoopGuardLangGraphRunner:
 
             # 4. Atomic idempotency reservation BEFORE calling tool_executor
             if not controller.reserve_tool_execution(tool_name, args, pre_risk):
+                self._emit_audit(task_id, "tool_blocked_duplicate", controller=controller, tool=tool_name, target=target)
                 recorder.mark_terminated("blocked_duplicate_side_effect", completed=False)
                 return {
                     "pre_check_route": "stop",
@@ -705,6 +754,7 @@ class LoopGuardLangGraphRunner:
                     controller.complete_tool_execution(
                         tool_name, args, pre_risk, error="Stale lease before fencing allocation", uncertain=False
                     )
+                    self._emit_audit(task_id, "tool_blocked_stale_lease", controller=controller, tool=tool_name)
                     recorder.mark_terminated("blocked_stale_lease", completed=False)
                     return {
                         "pre_check_route": "stop",
@@ -713,6 +763,14 @@ class LoopGuardLangGraphRunner:
                         "messages": [{"role": "system", "content": "Blocked execution by expired lease"}],
                     }
                 active_lease_ref[2] = gen
+                self._emit_audit(
+                    task_id,
+                    "fencing_generation_allocated",
+                    controller=controller,
+                    tool=tool_name,
+                    target=target,
+                    fencing_generation=gen,
+                )
 
             return {
                 "pre_check_route": "execute_tool",
@@ -734,14 +792,14 @@ class LoopGuardLangGraphRunner:
                 controller.complete_tool_execution(
                     tool_name, args, pre_risk, error="Operator kill switch active", uncertain=False
                 )
-                controller.audit_log.append(
-                    {
-                        "event": "operator_kill_switch_triggered",
-                        "reason": ks["reason"],
-                        "actor": ks["actor"],
-                        "activated_at": ks["activated_at"],
-                        "blocked_tool": tool_name,
-                    }
+                self._emit_audit(
+                    task_id,
+                    "operator_kill_switch_triggered",
+                    controller=controller,
+                    reason=ks["reason"],
+                    actor=ks["actor"],
+                    activated_at=ks["activated_at"],
+                    blocked_tool=tool_name,
                 )
                 recorder.mark_terminated("killed_by_operator", completed=False)
                 return {
@@ -760,6 +818,7 @@ class LoopGuardLangGraphRunner:
                 controller.complete_tool_execution(
                     tool_name, args, pre_risk, error="Lease expired before dispatch", uncertain=False
                 )
+                self._emit_audit(task_id, "lease_renewal_failed", controller=controller, tool=tool_name)
                 recorder.mark_terminated("blocked_stale_lease", completed=False)
                 return {
                     "completed": False,
@@ -775,6 +834,13 @@ class LoopGuardLangGraphRunner:
             if _accepts_kwarg(tool_executor, "fencing_token"):
                 exec_kwargs["fencing_token"] = active_lease_ref[2]
 
+            self._emit_audit(
+                task_id,
+                "tool_execution_started",
+                controller=controller,
+                tool=tool_name,
+                fencing_generation=active_lease_ref[2],
+            )
             heartbeat_stop = threading.Event()
             heartbeat_lost = threading.Event()
             heartbeat_thread: threading.Thread | None = None
@@ -800,6 +866,14 @@ class LoopGuardLangGraphRunner:
                 # Uncertain outcome (e.g. network timeout after send): mark IN_DOUBT to prevent duplicate retry
                 controller.complete_tool_execution(
                     tool_name, args, pre_risk, error=str(exc), uncertain=True
+                )
+                self._emit_audit(
+                    task_id,
+                    "tool_execution_uncertain",
+                    controller=controller,
+                    tool=tool_name,
+                    fencing_generation=active_lease_ref[2],
+                    error=str(exc),
                 )
                 recorder.mark_terminated(f"uncertain_execution_in_doubt: {exc}", completed=False)
                 return {
@@ -878,15 +952,24 @@ class LoopGuardLangGraphRunner:
             if state.get("human_approved"):
                 active_persisted_ref[0] = None
 
+            self._emit_audit(
+                task_id,
+                "tool_execution_completed",
+                controller=controller,
+                tool=tool_name,
+                error=err,
+                task_completed=evidence.goal_completed,
+                fencing_generation=active_lease_ref[2],
+            )
             if heartbeat_lost.is_set():
                 # Preserve actual external outcome; record lease loss separately without implying cancellation.
-                controller.audit_log.append(
-                    {
-                        "event": "lease_lost_during_execution",
-                        "tool": tool_name,
-                        "fencing_generation": active_lease_ref[2],
-                        "external_error": err,
-                    }
+                self._emit_audit(
+                    task_id,
+                    "lease_lost_during_execution",
+                    controller=controller,
+                    tool=tool_name,
+                    fencing_generation=active_lease_ref[2],
+                    external_error=err,
                 )
                 recorder.mark_terminated("lease_lost_after_dispatch", completed=False)
                 return {
@@ -1087,18 +1170,18 @@ class LoopGuardLangGraphRunner:
                 approved = True
                 actor = "simulation_auto"
 
-            controller.audit_log.append(
-                {
-                    "event": "human_approval_decision",
-                    "approved": approved,
-                    "actor": actor,
-                    "tool": state["current_tool"],
-                    "target": _extract_target(state["current_args"]),
-                    "fingerprint": state.get("approved_call_fingerprint"),
-                    "requested_at": state.get("approval_requested_at"),
-                    "expires_at": signed_expires_at,
-                    "resume_deadline_at": resume_deadline_at,
-                }
+            self._emit_audit(
+                task_id,
+                "human_approval_decision",
+                controller=controller,
+                approved=approved,
+                actor=actor,
+                tool=state["current_tool"],
+                target=_extract_target(state["current_args"]),
+                fingerprint=state.get("approved_call_fingerprint"),
+                requested_at=state.get("approval_requested_at"),
+                expires_at=signed_expires_at,
+                resume_deadline_at=resume_deadline_at,
             )
 
             if approved:
@@ -1369,12 +1452,16 @@ class LoopGuardLangGraphRunner:
     ) -> GenericRunResult:
         """Resume a paused human-approval execution with operator auth and creation-time TTL checks."""
         if self.production_mode and (not self.authorized_operators or self.operator_token_verifier is None):
+            self._emit_audit(task_id, "approval_rejected_auth", actor=actor, reason="missing_prod_auth_config")
             raise PermissionError("production_mode=True requires configured operator authentication")
         if not actor or not str(actor).strip():
+            self._emit_audit(task_id, "approval_rejected_auth", actor="", reason="empty_actor")
             raise PermissionError("Operator actor identity must be non-empty")
         if self.authorized_operators is not None and actor not in self.authorized_operators:
+            self._emit_audit(task_id, "approval_rejected_auth", actor=actor, reason="unauthorized_operator")
             raise PermissionError(f"Operator '{actor}' is not authorized to approve or reject '{task_id}'")
         if self.operator_token_verifier is not None and not self.operator_token_verifier(actor, operator_token):
+            self._emit_audit(task_id, "approval_rejected_auth", actor=actor, reason="invalid_operator_token")
             raise PermissionError(f"Operator '{actor}' failed authentication")
         validated_override_ttl = _validate_approval_ttl(approval_ttl_seconds, name="approval_ttl_seconds")
 
@@ -1400,6 +1487,7 @@ class LoopGuardLangGraphRunner:
                     f"Session '{task_id}' is already claimed or no longer awaiting approval"
                 )
             persisted, lease_token, fencing_generation = claimed
+            self._emit_audit(task_id, "approval_lease_claimed", actor=actor)
 
         with self._session_lock:
             session = self._sessions.get(task_id)
@@ -1492,13 +1580,7 @@ class LoopGuardLangGraphRunner:
         # Reject signed approvals when verification secret is unavailable (prevent downgrade across restart)
         # LG-03: Preserve the recoverable PENDING_APPROVAL session so an operator with the secret can still resume.
         if persisted is not None and persisted.get("approval_hmac") and self.approval_hmac_secret is None:
-            controller.audit_log.append(
-                {
-                    "event": "approval_rejected_missing_hmac_secret",
-                    "actor": actor,
-                    "task_id": task_id,
-                }
-            )
+            self._emit_audit(task_id, "approval_rejected_missing_hmac_secret", controller=controller, actor=actor)
             failure_trajectory = recorder.trajectory.model_copy(
                 update={"terminated": True, "termination_reason": "blocked_approval_mismatch", "completed": False}
             )
@@ -1521,13 +1603,12 @@ class LoopGuardLangGraphRunner:
         # Fail closed on malformed or missing mandatory expiry before any clock/expiry comparison
         created_ok, created_exp = parse_persisted_expiry(session.get("approval_expires_at"))
         if not created_ok:
-            controller.audit_log.append(
-                {
-                    "event": "approval_rejected_malformed_expiry",
-                    "actor": actor,
-                    "task_id": task_id,
-                    "raw_expires_at": repr(session.get("approval_expires_at")),
-                }
+            self._emit_audit(
+                task_id,
+                "approval_rejected_malformed_expiry",
+                controller=controller,
+                actor=actor,
+                raw_expires_at=repr(session.get("approval_expires_at")),
             )
             recorder.mark_terminated("blocked_approval_mismatch", completed=False)
             with self._session_lock:
@@ -1551,13 +1632,7 @@ class LoopGuardLangGraphRunner:
             or (isinstance(persisted, dict) and persisted.get("require_approval_expiry"))
         )
         if mandatory_expiry and created_exp is None:
-            controller.audit_log.append(
-                {
-                    "event": "approval_rejected_missing_expiry",
-                    "actor": actor,
-                    "task_id": task_id,
-                }
-            )
+            self._emit_audit(task_id, "approval_rejected_missing_expiry", controller=controller, actor=actor)
             recorder.mark_terminated("blocked_approval_mismatch", completed=False)
             with self._session_lock:
                 session["lease_ref"][0] = None
@@ -1581,13 +1656,12 @@ class LoopGuardLangGraphRunner:
             effective_exp = created_exp if created_exp is not None else override_exp
 
         if effective_exp is not None and time.time() > effective_exp:
-            controller.audit_log.append(
-                {
-                    "event": "approval_rejected_expired",
-                    "actor": actor,
-                    "task_id": task_id,
-                    "expires_at": effective_exp,
-                }
+            self._emit_audit(
+                task_id,
+                "approval_rejected_expired",
+                controller=controller,
+                actor=actor,
+                expires_at=effective_exp,
             )
             recorder.mark_terminated("blocked_approval_expired", completed=False)
             with self._session_lock:

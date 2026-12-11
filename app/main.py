@@ -189,7 +189,7 @@ class RuntimeServiceContainer:
         self,
         *,
         runtime_db_path: str | Path,
-        billing_db_path: str | Path,
+        billing_db_path: str | Path | None = None,
         operator_tokens: dict[str, str],
         approval_hmac_secret: str | bytes,
         approval_ttl_seconds: float = 300.0,
@@ -197,10 +197,14 @@ class RuntimeServiceContainer:
         billing_service_url: str | None = None,
     ) -> None:
         self.runtime_db_path = str(runtime_db_path)
-        self.billing_db_path = str(billing_db_path)
         self.billing_service_url = (billing_service_url or os.getenv("LOOPGUARD_BILLING_SERVICE_URL", "").strip()) or None
+        self.billing_db_path: str | None = (
+            None if self.billing_service_url else str(billing_db_path or "data/billing_service.db")
+        )
         self.operator_tokens = dict(operator_tokens)
-        self.billing_service = IndependentBillingService(self.billing_db_path)
+        self.billing_service: IndependentBillingService | None = (
+            IndependentBillingService(self.billing_db_path) if self.billing_db_path is not None else None
+        )
         self.saver = SQLiteCheckpointSaver(self.runtime_db_path)
         policy = LearnedModelPolicy() if policy_mode == "adaptive_learned" else RuleBasedPolicy()
         self.runner = LoopGuardLangGraphRunner(
@@ -228,8 +232,10 @@ class RuntimeServiceContainer:
     def make_agent(self, *, mode: str, account_id: str, amount_cents: int) -> IndependentSupportAgent:
         return IndependentSupportAgent(mode=mode, account_id=account_id, amount_cents=amount_cents)
 
-    def make_executor(self):
+    def make_executor(self, *, simulate_primary_down: bool = False):
         if not self.billing_service_url:
+            assert self.billing_service is not None
+            self.billing_service.persistent_primary_down = simulate_primary_down
             return self.billing_service.execute
         base_url = self.billing_service_url.rstrip("/")
 
@@ -246,6 +252,7 @@ class RuntimeServiceContainer:
                     "args": args,
                     "idempotency_key": idempotency_key,
                     "fencing_token": fencing_token,
+                    "simulate_primary_down": simulate_primary_down,
                 }
             ).encode("utf-8")
             req = urllib.request.Request(
@@ -305,10 +312,12 @@ def get_runtime_container() -> RuntimeServiceContainer:
             raise HTTPException(status_code=503, detail="Operator credentials must be non-placeholder")
 
     rt_db = os.getenv("LOOPGUARD_RUNTIME_DB", "data/runtime_api.db")
-    svc_db = os.getenv("LOOPGUARD_BILLING_DB", "data/billing_service.db")
+    billing_url = os.getenv("LOOPGUARD_BILLING_SERVICE_URL", "").strip() or None
+    svc_db = None if billing_url else os.getenv("LOOPGUARD_BILLING_DB", "data/billing_service.db")
     _runtime_container = RuntimeServiceContainer(
         runtime_db_path=rt_db,
         billing_db_path=svc_db,
+        billing_service_url=billing_url,
         operator_tokens={str(k): str(v) for k, v in tokens.items()},
         approval_hmac_secret=hmac_secret,
     )
@@ -383,11 +392,13 @@ def _serialize_runtime_result(task_id: str, res: Any, container: RuntimeServiceC
 
 
 def _evaluate_readiness() -> tuple[bool, dict[str, Any]]:
-    """Verify mandatory readiness: model artifact, protected runtime credentials, and SQLite DB connectivity."""
+    """Verify mandatory readiness: model artifact, protected credentials, local DB, and remote HTTP service."""
     model_path = Path(os.getenv("LOOPGUARD_MODEL_PATH", "models/loopguard_policy_v1.joblib"))
     model_ok = model_path.exists()
     runtime_ok = False
     db_ok = False
+    remote_billing_ok = True
+    remote_billing_required = False
     errors: list[str] = []
 
     if not model_ok:
@@ -399,17 +410,32 @@ def _evaluate_readiness() -> tuple[bool, dict[str, Any]]:
         try:
             with sqlite3.connect(container.runtime_db_path, timeout=5.0) as c1:
                 c1.execute("SELECT 1").fetchone()
-            with sqlite3.connect(container.billing_db_path, timeout=5.0) as c2:
-                c2.execute("SELECT 1").fetchone()
+            if container.billing_db_path is not None:
+                with sqlite3.connect(container.billing_db_path, timeout=5.0) as c2:
+                    c2.execute("SELECT 1").fetchone()
             db_ok = True
         except Exception:
             errors.append("database_unavailable")
+
+        if container.billing_service_url:
+            remote_billing_required = True
+            remote_billing_ok = False
+            try:
+                health_url = f"{container.billing_service_url.rstrip('/')}/health"
+                with urllib.request.urlopen(health_url, timeout=2.0) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                    if resp.status == 200 and body.get("status") == "ok":
+                        remote_billing_ok = True
+                    else:
+                        errors.append("remote_billing_unhealthy")
+            except Exception:
+                errors.append("remote_billing_unavailable")
     except HTTPException as exc:
         errors.append(f"protected_runtime_unconfigured: {exc.detail}")
     except Exception:
         errors.append("protected_runtime_error")
 
-    ready = model_ok and runtime_ok and db_ok
+    ready = model_ok and runtime_ok and db_ok and remote_billing_ok
     payload = {
         "status": "ok" if ready else "not_ready",
         "ready": ready,
@@ -417,10 +443,13 @@ def _evaluate_readiness() -> tuple[bool, dict[str, Any]]:
         "model_artifact_present": model_ok,
         "protected_runtime_configured": runtime_ok,
         "database_ready": db_ok,
+        "remote_billing_required": remote_billing_required,
+        "remote_billing_ready": remote_billing_ok,
         "checks": {
             "model_artifact": model_ok,
             "protected_runtime": runtime_ok,
             "database": db_ok,
+            "remote_billing_service": remote_billing_ok,
         },
         "errors": errors,
     }
@@ -458,13 +487,12 @@ def execute_independent_task(
         "ASK_HUMAN",
         "STOP",
     ]
-    container.billing_service.persistent_primary_down = req.mode == "persistent_outage"
     try:
         res = container.runner.run(
             task_id=req.task_id,
             task=req.task,
             agent=agent,
-            tool_executor=container.make_executor(),
+            tool_executor=container.make_executor(simulate_primary_down=(req.mode == "persistent_outage")),
             initial_tool=init_tool,
             initial_args=init_args,
             available_actions=available,
@@ -538,6 +566,17 @@ def resume_approval_endpoint(
 class ReconcileRequest(BaseModel):
     fingerprint: str = Field(min_length=8)
     succeeded: bool
+    task_id: str = Field(default="manual")
+
+
+@app.get("/api/v1/tasks/{task_id}/audit")
+def get_task_audit(
+    task_id: str,
+    _operator: str = Depends(require_operator_auth),
+    container: RuntimeServiceContainer = Depends(get_runtime_container),
+) -> dict[str, Any]:
+    """Retrieve durable redacted audit events for task_id across restarts."""
+    return {"task_id": task_id, "audit_log": container.saver.get_audit_log(task_id)}
 
 
 @app.get("/api/v1/tasks/{task_id}/status")
@@ -566,7 +605,9 @@ def api_reconcile_in_doubt(
     container: RuntimeServiceContainer = Depends(get_runtime_container),
 ) -> dict[str, Any]:
     """Explicitly reconcile an IN_DOUBT execution state after verifying downstream state."""
-    changed = container.runner.idempotency_store.reconcile(req.fingerprint, succeeded=req.succeeded)
+    changed = container.runner.reconcile_tool_execution(
+        req.task_id, req.fingerprint, succeeded=req.succeeded, actor=operator
+    )
     if not changed:
         raise HTTPException(
             status_code=409,

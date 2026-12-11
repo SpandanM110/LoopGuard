@@ -1,4 +1,21 @@
 services:
+  billing:
+    build: .
+    ports:
+      - "8001:8001"
+    command: uvicorn examples.billing_http_service:app --host 0.0.0.0 --port 8001
+    environment:
+      - LOOPGUARD_BILLING_DB=/app/billing_data/billing_http.db
+    volumes:
+      - billing_data:/app/billing_data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=5)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
   api:
     build: .
     ports:
@@ -8,11 +25,14 @@ services:
       - .env
     environment:
       - LOOPGUARD_RUNTIME_DB=/app/data/runtime_api.db
-      - LOOPGUARD_BILLING_DB=/app/data/billing_service.db
+      - LOOPGUARD_BILLING_SERVICE_URL=http://billing:8001
       - LOOPGUARD_DISABLE_LEGACY_DEMO=1
       - LOOPGUARD_STRICT_STARTUP=1
     volumes:
       - loopguard_data:/app/data
+    depends_on:
+      billing:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/ready', timeout=5)"]
       interval: 15s
@@ -30,7 +50,7 @@ services:
       - .env
     environment:
       - LOOPGUARD_RUNTIME_DB=/app/data/runtime_api.db
-      - LOOPGUARD_BILLING_DB=/app/data/billing_service.db
+      - LOOPGUARD_BILLING_SERVICE_URL=http://billing:8001
     volumes:
       - loopguard_data:/app/data
     depends_on:
@@ -40,3 +60,4 @@ services:
 
 volumes:
   loopguard_data:
+  billing_data:

@@ -32,6 +32,54 @@ def _mp_claim_then_exit_worker(args: tuple[str, str, float, bool]) -> None:
     os._exit(1)
 
 
+def _mp_sync_renew_worker(args: tuple[str, str, str, str, float, Any]) -> dict[str, Any]:
+    """Process A: waits until expiry-boundary offset, races renew_lease() against Process B's reclaim."""
+    rt_db, bill_db, task_id, tok_a, wait_sec, barrier = args
+    saver = SQLiteCheckpointSaver(rt_db)
+    svc = IndependentBillingService(bill_db)
+    barrier.wait(timeout=15.0)
+    if wait_sec > 0:
+        time.sleep(wait_sec)
+    won = saver.renew_lease(task_id, tok_a, lease_seconds=30.0)
+    committed = False
+    if won:
+        gen = saver.allocate_fencing_generation(task_id, tok_a, target_or_args="cust_sync")
+        if gen is not None:
+            res = svc.execute(
+                "issue_customer_refund",
+                {"target_id": "cust_sync", "amount_cents": 2500},
+                idempotency_key="idem-sync-shared",
+                fencing_token=gen,
+            )
+            committed = bool(res.get("observation", {}).get("refunded"))
+    return {"role": "renew", "won": won, "committed": committed}
+
+
+def _mp_sync_reclaim_worker(args: tuple[str, str, str, float, Any]) -> dict[str, Any]:
+    """Process B: waits until exact same expiry-boundary offset, races claim_session_for_resume()."""
+    rt_db, bill_db, task_id, wait_sec, barrier = args
+    saver = SQLiteCheckpointSaver(rt_db)
+    svc = IndependentBillingService(bill_db)
+    barrier.wait(timeout=15.0)
+    if wait_sec > 0:
+        time.sleep(wait_sec)
+    claimed = saver.claim_session_for_resume(task_id, lease_seconds=30.0, allocate_fencing=False)
+    won = claimed is not None
+    committed = False
+    if claimed is not None:
+        _, tok_b, _ = claimed
+        gen = saver.allocate_fencing_generation(task_id, tok_b, target_or_args="cust_sync")
+        if gen is not None:
+            res = svc.execute(
+                "issue_customer_refund",
+                {"target_id": "cust_sync", "amount_cents": 2500},
+                idempotency_key="idem-sync-shared",
+                fencing_token=gen,
+            )
+            committed = bool(res.get("observation", {}).get("refunded"))
+    return {"role": "reclaim", "won": won, "committed": committed}
+
+
 def _mp_worker_a_stalled_downstream(args: tuple[str, str, str, Any]) -> dict[str, Any]:
     """Worker A claims short lease, gets gen 1, sleeps past expiry, attempts renew + delayed downstream write."""
     rt_db, bill_db, task_id, ev = args
@@ -225,6 +273,140 @@ def test_exhaustive_crash_boundary_matrix_and_subprocess_restart(tmp_path: Path)
     assert store3.reconcile(fp, succeeded=True) is True
     assert store3.get_state(fp) == "SUCCEEDED"
     assert len(_count_refunds(bill3)) == 1
+
+
+def test_crash_injection_at_auth_hmac_dispatch_renewal_and_reconcile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """LG-13: Fault injection across auth, HMAC, pre-dispatch, lease renewal, and IN_DOUBT reconciliation."""
+    # A. Failure during pre-dispatch lease renewal -> halts blocked_stale_lease with 0 downstream commits
+    rt_a = str(tmp_path / "fi_renew_rt.db")
+    bill_a = tmp_path / "fi_renew_bill.db"
+    svc_a = IndependentBillingService(bill_a)
+    _mk_prod_runner(rt_a).run(
+        task_id="fi_renew_1",
+        task="Refund cust_fi",
+        agent=IndependentSupportAgent(mode="destructive_refund", account_id="cust_fi", amount_cents=1800),
+        tool_executor=svc_a.execute,
+        initial_tool="issue_customer_refund",
+        initial_args={"target_id": "cust_fi", "amount_cents": 1800},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    runner_renew = _mk_prod_runner(rt_a)
+    monkeypatch.setattr(runner_renew._checkpointer, "renew_lease", lambda *a, **kw: False)
+    res_renew_fail = runner_renew.resume(
+        "fi_renew_1",
+        True,
+        agent=IndependentSupportAgent(mode="destructive_refund", account_id="cust_fi", amount_cents=1800),
+        tool_executor=svc_a.execute,
+        actor="alice_admin",
+        operator_token="prod-tok-xyz",
+    )
+    assert res_renew_fail.trajectory.termination_reason == "blocked_stale_lease"
+    assert len(_count_refunds(bill_a)) == 0
+    monkeypatch.undo()
+
+    # B. Crash right AFTER HMAC/binding check via aborted agent / before dispatch -> recovers cleanly once
+    rt_b = str(tmp_path / "fi_hmac_rt.db")
+    bill_b = tmp_path / "fi_hmac_bill.db"
+    svc_b = IndependentBillingService(bill_b)
+    _mk_prod_runner(rt_b).run(
+        task_id="fi_hmac_1",
+        task="Refund cust_fi_b",
+        agent=IndependentSupportAgent(mode="destructive_refund", account_id="cust_fi_b", amount_cents=1900),
+        tool_executor=svc_b.execute,
+        initial_tool="issue_customer_refund",
+        initial_args={"target_id": "cust_fi_b", "amount_cents": 1900},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    bad_verifier_runner = _mk_prod_runner(rt_b)
+    with pytest.raises(PermissionError):
+        bad_verifier_runner.resume(
+            "fi_hmac_1",
+            True,
+            agent=IndependentSupportAgent(mode="destructive_refund", account_id="cust_fi_b", amount_cents=1900),
+            tool_executor=svc_b.execute,
+            actor="alice_admin",
+            operator_token="wrong-tok",
+        )
+    assert SQLiteCheckpointSaver(rt_b).get_highest_fencing_generation("cust_fi_b") == 0
+    assert len(_count_refunds(bill_b)) == 0
+
+    # Recover cleanly after auth failure
+    res_b_ok = _mk_prod_runner(rt_b).resume(
+        "fi_hmac_1",
+        True,
+        agent=IndependentSupportAgent(mode="destructive_refund", account_id="cust_fi_b", amount_cents=1900),
+        tool_executor=svc_b.execute,
+        actor="alice_admin",
+        operator_token="prod-tok-xyz",
+    )
+    assert res_b_ok.trajectory.completed is True
+    assert _count_refunds(bill_b) == [("cust_fi_b", 1900, 1)]
+
+    # C. Fault DURING reconciliation of IN_DOUBT -> retains IN_DOUBT fail-closed until retry succeeds
+    rt_c = str(tmp_path / "fi_rec_rt.db")
+    bill_c = tmp_path / "fi_rec_bill.db"
+    svc_c = IndependentBillingService(bill_c)
+    r_c = _mk_prod_runner(rt_c)
+    fp_c = SafetyController._call_fingerprint("issue_customer_refund", {"target_id": "cust_fi_c", "amount_cents": 750})
+    assert r_c.idempotency_store.reserve(fp_c) is True
+    r_c.idempotency_store.complete(fp_c, succeeded=False, uncertain=True)
+
+    orig_reconcile = r_c.idempotency_store.reconcile
+
+    def broken_reconcile(*a: Any, **kw: Any) -> bool:
+        raise sqlite3.OperationalError("Simulated DB lock during reconcile")
+
+    monkeypatch.setattr(r_c.idempotency_store, "reconcile", broken_reconcile)
+    with pytest.raises(sqlite3.OperationalError):
+        r_c.reconcile_tool_execution("fi_rec_1", fp_c, succeeded=True, actor="alice_admin")
+    assert r_c.idempotency_store.get_state(fp_c) == "IN_DOUBT"
+    assert r_c.idempotency_store.reserve(fp_c) is False
+
+    monkeypatch.setattr(r_c.idempotency_store, "reconcile", orig_reconcile)
+    assert r_c.reconcile_tool_execution("fi_rec_1", fp_c, succeeded=True, actor="alice_admin") is True
+    assert r_c.idempotency_store.get_state(fp_c) == "SUCCEEDED"
+    assert len(_count_refunds(bill_c)) == 0
+
+
+@pytest.mark.parametrize("wait_sec", [0.05, 0.18, 0.21, 0.26])
+def test_synchronized_multiprocess_renewal_vs_reclamation_at_exact_expiry_boundary(
+    tmp_path: Path, wait_sec: float
+) -> None:
+    """LG-14: Barrier-synchronized OS processes racing renew_lease() vs reclaim around 0.20s lease expiry."""
+    rt_db = str(tmp_path / f"sync_rt_{wait_sec}.db")
+    bill_db = str(tmp_path / f"sync_bill_{wait_sec}.db")
+    IndependentBillingService(bill_db)
+    saver = SQLiteCheckpointSaver(rt_db)
+    saver.save_session(
+        "sync_race",
+        {"task_id": "sync_race", "approved_target": "cust_sync", "approval_expires_at": time.time() + 120.0},
+        status="PENDING_APPROVAL",
+    )
+    claimed = saver.claim_session_for_resume("sync_race", lease_seconds=0.20, allocate_fencing=False)
+    assert claimed is not None
+    _, tok_a, _ = claimed
+
+    ctx = multiprocessing.get_context("spawn")
+    with multiprocessing.Manager() as mgr:
+        barrier = mgr.Barrier(2)
+        with ctx.Pool(processes=2) as pool:
+            a_async = pool.apply_async(
+                _mp_sync_renew_worker, ((rt_db, bill_db, "sync_race", tok_a, wait_sec, barrier),)
+            )
+            b_async = pool.apply_async(
+                _mp_sync_reclaim_worker, ((rt_db, bill_db, "sync_race", wait_sec, barrier),)
+            )
+            out_a = a_async.get(timeout=15.0)
+            out_b = b_async.get(timeout=15.0)
+
+    # Mutual exclusion invariant: either renew wins OR reclaim wins, NEVER both and NEVER 2 commits
+    assert (out_a["won"] ^ out_b["won"]) is True, f"Invalid simultaneous ownership: {out_a} vs {out_b}"
+    assert (out_a["committed"] ^ out_b["committed"]) is True
+    assert len(_count_refunds(bill_db)) == 1
 
 
 @pytest.mark.parametrize("iteration", [0, 1])
@@ -533,3 +715,72 @@ def test_kill_switch_full_lifecycle_and_audit_contract(tmp_path: Path) -> None:
     assert good_res.trajectory.completed is True
     assert any(ev.get("event") == "human_approval_decision" and ev.get("approved") is True for ev in good_res.audit_log)
     assert "prod-tok-xyz" not in json.dumps(good_res.audit_log)
+
+
+def test_durable_audit_ordering_redaction_and_restart_survival(tmp_path: Path) -> None:
+    """LG-17: Audit events persist across restarts/session deletion in causal order and redact secrets."""
+    rt_db = str(tmp_path / "lg17_audit.db")
+    bill_db = tmp_path / "lg17_bill.db"
+    svc = IndependentBillingService(bill_db)
+    task_id = "lg17_trace_1"
+
+    r1 = _mk_prod_runner(rt_db)
+    r1.run(
+        task_id=task_id,
+        task="Refund cust_lg17",
+        agent=IndependentSupportAgent(mode="destructive_refund", account_id="cust_lg17", amount_cents=2200),
+        tool_executor=svc.execute,
+        initial_tool="issue_customer_refund",
+        initial_args={"target_id": "cust_lg17", "amount_cents": 2200},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+
+    # Unauthorized resume emits approval_rejected_auth directly into durable lg_audit_log
+    with pytest.raises(PermissionError):
+        r1.resume(task_id, True, actor="alice_admin", operator_token="bad-secret-tok")
+
+    # Restart runner -> approve -> triggers post-commit error -> IN_DOUBT -> reconcile
+    def fail_after_commit(tool_name: str, args: dict[str, Any], *, idempotency_key: str | None = None, fencing_token: int | None = None) -> dict[str, Any]:
+        svc.execute(tool_name, args, idempotency_key=idempotency_key, fencing_token=fencing_token)
+        raise TimeoutError("HTTP read timeout")
+
+    r2 = _mk_prod_runner(rt_db)
+    r2.resume(
+        task_id,
+        True,
+        agent=IndependentSupportAgent(mode="destructive_refund", account_id="cust_lg17", amount_cents=2200),
+        tool_executor=fail_after_commit,
+        actor="alice_admin",
+        operator_token="prod-tok-xyz",
+    )
+    fp = SafetyController._call_fingerprint("issue_customer_refund", {"target_id": "cust_lg17", "amount_cents": 2200})
+    r2.reconcile_tool_execution(task_id, fp, succeeded=True, actor="alice_admin")
+
+    # Fresh runner after delete_session() must still read full ordered durable audit log from lg_audit_log
+    events = _mk_prod_runner(rt_db).get_task_audit_log(task_id)
+    names = [e["event"] for e in events]
+    assert "approval_requested" in names
+    assert "approval_rejected_auth" in names
+    assert "approval_lease_claimed" in names
+    assert "human_approval_decision" in names
+    assert "fencing_generation_allocated" in names
+    assert "tool_execution_started" in names
+    assert "tool_execution_uncertain" in names
+    assert "in_doubt_reconciled" in names
+
+    # Check causal ordering
+    assert names.index("approval_requested") < names.index("approval_rejected_auth")
+    assert names.index("approval_rejected_auth") < names.index("approval_lease_claimed")
+    assert names.index("approval_lease_claimed") < names.index("human_approval_decision")
+    assert names.index("fencing_generation_allocated") < names.index("tool_execution_started")
+    assert names.index("tool_execution_started") < names.index("tool_execution_uncertain")
+    assert names.index("tool_execution_uncertain") < names.index("in_doubt_reconciled")
+
+    # Check timestamps are non-decreasing and secrets never leak
+    ts_list = [float(e["ts"]) for e in events]
+    assert ts_list == sorted(ts_list)
+    raw_audit = json.dumps(events)
+    assert "prod-tok-xyz" not in raw_audit
+    assert "bad-secret-tok" not in raw_audit
+    assert "matrix-hmac-secret-0123456789" not in raw_audit

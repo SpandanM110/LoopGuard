@@ -7,6 +7,7 @@ import time
 from typing import Any
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from examples.independent_agent import IndependentBillingService
@@ -33,9 +34,27 @@ class ToolExecuteRequest(BaseModel):
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
+def health() -> JSONResponse:
+    """Verify the remote billing service's own SQLite database is accessible."""
+    try:
+        svc = get_service()
+        with svc._connect() as conn:
+            conn.execute("SELECT 1").fetchone()
+        return JSONResponse(status_code=200, content={"status": "ok", "service": "billing_http"})
+    except Exception:
+        return JSONResponse(status_code=503, content={"status": "not_ready", "service": "billing_http"})
+
+
+@app.get("/refunds/{resource_id}")
+def get_refunds_for_resource(resource_id: str) -> dict[str, Any]:
+    """Read committed refunds for resource_id from this service's independent SQLite DB."""
     svc = get_service()
-    return {"status": "ok", "db_path": svc.db_path}
+    with svc._connect() as conn:
+        rows = conn.execute(
+            "SELECT resource_id, amount_cents, fencing_generation FROM refunds WHERE resource_id = ?",
+            (resource_id,),
+        ).fetchall()
+    return {"resource_id": resource_id, "refunds": [list(r) for r in rows]}
 
 
 @app.post("/tools/execute")
