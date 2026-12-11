@@ -207,9 +207,13 @@ class LoopGuardLangGraphRunner:
         operator_token_verifier: Callable[[str, str | None], bool] | None = None,
         production_mode: bool = False,
         approval_hmac_secret: str | bytes | None = None,
+        require_approval_expiry: bool | None = None,
     ) -> None:
         eff_require_schemas = (
             production_mode if require_tool_arg_schemas is None else require_tool_arg_schemas
+        )
+        eff_require_expiry = (
+            production_mode if require_approval_expiry is None else require_approval_expiry
         )
         schemas_map = tool_arg_schemas or {}
         if production_mode:
@@ -239,6 +243,10 @@ class LoopGuardLangGraphRunner:
             if len(sec_bytes) < 16:
                 raise ValueError("approval_hmac_secret must be at least 16 bytes")
         validated_ttl = _validate_approval_ttl(approval_ttl_seconds, name="approval_ttl_seconds")
+        if eff_require_expiry and validated_ttl is None:
+            raise ValueError(
+                "approval_ttl_seconds is required when require_approval_expiry=True (production_mode=True)"
+            )
         self.policy = policy
         self.safety_config = safety_config or SafetyConfig()
         self.progress_evaluator = progress_evaluator or DeterministicProgressEvaluator()
@@ -257,6 +265,7 @@ class LoopGuardLangGraphRunner:
         self.operator_token_verifier = operator_token_verifier
         self.production_mode = production_mode
         self.approval_hmac_secret = approval_hmac_secret
+        self.require_approval_expiry = eff_require_expiry
         if idempotency_store is not None:
             self.idempotency_store: InMemoryIdempotencyStore | SQLiteIdempotencyStore = idempotency_store
         elif durable_db_path is not None:
@@ -455,6 +464,27 @@ class LoopGuardLangGraphRunner:
                         "termination_reason": "blocked_approval_mismatch",
                         "messages": [{"role": "system", "content": "Malformed human approval expiry timestamp"}],
                     }
+                p_meta_for_exp = active_persisted_ref[0]
+                mandatory_exp = bool(
+                    self.require_approval_expiry
+                    or active_ttl_ref[0] is not None
+                    or (isinstance(p_meta_for_exp, dict) and p_meta_for_exp.get("require_approval_expiry"))
+                )
+                if interrupt_enabled and mandatory_exp and exp is None:
+                    controller.audit_log.append(
+                        {
+                            "event": "approval_rejected_missing_expiry",
+                            "task_id": task_id,
+                            "tool": tool_name,
+                        }
+                    )
+                    recorder.mark_terminated("blocked_approval_mismatch", completed=False)
+                    return {
+                        "pre_check_route": "stop",
+                        "recovery_action": "STOP",
+                        "termination_reason": "blocked_approval_mismatch",
+                        "messages": [{"role": "system", "content": "Missing mandatory human approval expiry timestamp"}],
+                    }
                 now_ts = time.time()
                 if (exp is not None and now_ts > exp) or (resume_dl is not None and now_ts > resume_dl):
                     recorder.mark_terminated("blocked_approval_expired", completed=False)
@@ -504,6 +534,21 @@ class LoopGuardLangGraphRunner:
                             "recovery_action": "STOP",
                             "termination_reason": "blocked_approval_mismatch",
                             "messages": [{"role": "system", "content": "Malformed persisted approval expiry timestamp"}],
+                        }
+                    if bool(self.require_approval_expiry or p_meta.get("require_approval_expiry")) and p_exp is None:
+                        controller.audit_log.append(
+                            {
+                                "event": "approval_rejected_missing_expiry",
+                                "task_id": task_id,
+                                "tool": tool_name,
+                            }
+                        )
+                        recorder.mark_terminated("blocked_approval_mismatch", completed=False)
+                        return {
+                            "pre_check_route": "stop",
+                            "recovery_action": "STOP",
+                            "termination_reason": "blocked_approval_mismatch",
+                            "messages": [{"role": "system", "content": "Missing mandatory persisted approval expiry"}],
                         }
                     if p_exp is not None and time.time() > p_exp:
                         recorder.mark_terminated("blocked_approval_expired", completed=False)
@@ -1175,6 +1220,10 @@ class LoopGuardLangGraphRunner:
             if approval_ttl_seconds is None
             else _validate_approval_ttl(approval_ttl_seconds, name="approval_ttl_seconds")
         )
+        if self.require_approval_expiry and eff_ttl is None:
+            raise ValueError(
+                "Effective approval_ttl_seconds is required when require_approval_expiry=True"
+            )
 
         recorder = TrajectoryRecorder(task_id=task_id, task=task, max_budget=max_budget)
         controller = SafetyController(
@@ -1272,6 +1321,7 @@ class LoopGuardLangGraphRunner:
                 "approval_status": "PENDING_APPROVAL",
                 "approval_requested_at": req_at,
                 "approval_expires_at": exp_at,
+                "require_approval_expiry": bool(self.require_approval_expiry or eff_ttl is not None),
                 "approved_tool": intr_val.get("tool") if isinstance(intr_val, dict) else None,
                 "approved_target": intr_val.get("target") if isinstance(intr_val, dict) else None,
                 "fencing_scope": SQLiteCheckpointSaver.canonical_fencing_scope(
@@ -1295,6 +1345,7 @@ class LoopGuardLangGraphRunner:
                     "approval_status": "PENDING_APPROVAL",
                     "approval_requested_at": req_at,
                     "approval_expires_at": exp_at,
+                    "require_approval_expiry": bool(self.require_approval_expiry or eff_ttl is not None),
                 }
             if isinstance(self._checkpointer, SQLiteCheckpointSaver):
                 self._checkpointer.save_session(
@@ -1339,6 +1390,7 @@ class LoopGuardLangGraphRunner:
                 lease_seconds=lease_seconds,
                 allocate_fencing=False,
                 approval_ttl_override_expires_at=override_exp_for_claim,
+                require_approval_expiry=self.require_approval_expiry,
             )
             if claimed is None:
                 existing = self._checkpointer.load_session(task_id)
@@ -1412,6 +1464,7 @@ class LoopGuardLangGraphRunner:
                     "approval_status": "RESUMING",
                     "approval_requested_at": persisted.get("approval_requested_at"),
                     "approval_expires_at": persisted.get("approval_expires_at"),
+                    "require_approval_expiry": bool(persisted.get("require_approval_expiry")),
                 }
                 self._sessions[task_id] = session
             elif session is not None:
@@ -1465,7 +1518,7 @@ class LoopGuardLangGraphRunner:
                 approval_status="PENDING_APPROVAL",
             )
 
-        # Fail closed on malformed persisted expiry before any clock/expiry comparison
+        # Fail closed on malformed or missing mandatory expiry before any clock/expiry comparison
         created_ok, created_exp = parse_persisted_expiry(session.get("approval_expires_at"))
         if not created_ok:
             controller.audit_log.append(
@@ -1474,6 +1527,35 @@ class LoopGuardLangGraphRunner:
                     "actor": actor,
                     "task_id": task_id,
                     "raw_expires_at": repr(session.get("approval_expires_at")),
+                }
+            )
+            recorder.mark_terminated("blocked_approval_mismatch", completed=False)
+            with self._session_lock:
+                session["lease_ref"][0] = None
+                session["lease_ref"][2] = None
+                self._sessions.pop(task_id, None)
+            if isinstance(self._checkpointer, SQLiteCheckpointSaver):
+                self._checkpointer.delete_session(task_id, lease_token=lease_token)
+            return GenericRunResult(
+                trajectory=recorder.trajectory,
+                outcomes=outcomes,
+                wasted_calls=stats["wasted_calls"],
+                audit_log=list(controller.audit_log),
+                approval_status="REJECTED",
+            )
+
+        mandatory_expiry = bool(
+            self.require_approval_expiry
+            or self.approval_ttl_seconds is not None
+            or session.get("require_approval_expiry")
+            or (isinstance(persisted, dict) and persisted.get("require_approval_expiry"))
+        )
+        if mandatory_expiry and created_exp is None:
+            controller.audit_log.append(
+                {
+                    "event": "approval_rejected_missing_expiry",
+                    "actor": actor,
+                    "task_id": task_id,
                 }
             )
             recorder.mark_terminated("blocked_approval_mismatch", completed=False)

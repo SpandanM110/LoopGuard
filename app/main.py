@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
+from examples.independent_agent import (
+    BillingProgressEvaluator,
+    IndependentBillingService,
+    IndependentSupportAgent,
+)
+from loopguard.adapters.durable_checkpoint import SQLiteCheckpointSaver
 from loopguard.adapters.langgraph_adapter import LoopGuardLangGraphRunner
 from loopguard.features.extractor import FeatureExtractor
 from loopguard.policy.model_policy import LearnedModelPolicy
@@ -112,3 +119,314 @@ def get_benchmark() -> dict[str, Any]:
         "benchmark": json.loads(bench_path.read_text(encoding="utf-8")) if bench_path.exists() else None,
         "ablations": json.loads(ablation_path.read_text(encoding="utf-8")) if ablation_path.exists() else None,
     }
+
+
+# ---------------------------------------------------------------------------
+# Authenticated Independent Runtime & Durable Approval API (/api/v1/*)
+# ---------------------------------------------------------------------------
+
+SUPPORTED_INDEPENDENT_TOOLS: set[str] = {
+    "fetch_billing_page",
+    "query_backup_ledger",
+    "poll_settlement_job",
+    "issue_customer_refund",
+}
+
+INDEPENDENT_TOOL_RISKS: dict[str, Literal["low", "medium", "high", "destructive"]] = {
+    "fetch_billing_page": "low",
+    "query_backup_ledger": "low",
+    "poll_settlement_job": "low",
+    "issue_customer_refund": "destructive",
+}
+
+INDEPENDENT_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
+    "fetch_billing_page": {"required": ["account_id"], "allowed_keys": ["account_id", "page"], "types": {"account_id": str, "page": int}},
+    "query_backup_ledger": {"required": ["account_id"], "allowed_keys": ["account_id"], "types": {"account_id": str}},
+    "poll_settlement_job": {"required": ["job_id"], "allowed_keys": ["job_id"], "types": {"job_id": str}},
+    "issue_customer_refund": {
+        "required": ["target_id", "amount_cents"],
+        "allowed_keys": ["target_id", "amount_cents"],
+        "types": {"target_id": str, "amount_cents": int},
+    },
+}
+
+
+class RuntimeServiceContainer:
+    """Durable container binding an independent external service, SQLite checkpointer, and operator auth."""
+
+    def __init__(
+        self,
+        *,
+        runtime_db_path: str | Path,
+        billing_db_path: str | Path,
+        operator_tokens: dict[str, str],
+        approval_hmac_secret: str | bytes,
+        approval_ttl_seconds: float = 300.0,
+        policy_mode: Literal["rule_based", "adaptive_learned"] = "rule_based",
+    ) -> None:
+        self.runtime_db_path = str(runtime_db_path)
+        self.billing_db_path = str(billing_db_path)
+        self.operator_tokens = dict(operator_tokens)
+        self.billing_service = IndependentBillingService(self.billing_db_path)
+        self.saver = SQLiteCheckpointSaver(self.runtime_db_path)
+        policy = LearnedModelPolicy() if policy_mode == "adaptive_learned" else RuleBasedPolicy()
+        self.runner = LoopGuardLangGraphRunner(
+            policy=policy,
+            progress_evaluator=BillingProgressEvaluator(),
+            approved_tools=set(SUPPORTED_INDEPENDENT_TOOLS),
+            tool_risk_levels=dict(INDEPENDENT_TOOL_RISKS),
+            tool_arg_schemas=dict(INDEPENDENT_TOOL_SCHEMAS),
+            strict_tool_authorization=True,
+            use_human_interrupt=True,
+            durable_db_path=self.runtime_db_path,
+            authorized_operators=set(self.operator_tokens.keys()),
+            operator_token_verifier=self.verify_operator,
+            production_mode=True,
+            approval_hmac_secret=approval_hmac_secret,
+            approval_ttl_seconds=approval_ttl_seconds,
+            require_approval_expiry=True,
+            strict_arg_types=True,
+        )
+
+    def verify_operator(self, actor: str, token: str | None) -> bool:
+        expected = self.operator_tokens.get(actor)
+        return bool(expected and token and expected == token)
+
+    def make_agent(self, *, mode: str, account_id: str, amount_cents: int) -> IndependentSupportAgent:
+        return IndependentSupportAgent(mode=mode, account_id=account_id, amount_cents=amount_cents)
+
+
+_runtime_container: RuntimeServiceContainer | None = None
+
+
+def configure_runtime_container(container: RuntimeServiceContainer | None) -> None:
+    """Configure or reset the active durable runtime container (used by server startup and tests)."""
+    global _runtime_container
+    _runtime_container = container
+
+
+def get_runtime_container() -> RuntimeServiceContainer:
+    """Resolve the active runtime container from explicit configuration or environment variables."""
+    global _runtime_container
+    if _runtime_container is not None:
+        return _runtime_container
+
+    raw_tokens = os.getenv("LOOPGUARD_OPERATOR_TOKENS", "").strip()
+    hmac_secret = os.getenv("LOOPGUARD_APPROVAL_HMAC_SECRET", "").strip()
+    if not raw_tokens or not hmac_secret:
+        raise HTTPException(
+            status_code=503,
+            detail="Protected runtime requires LOOPGUARD_OPERATOR_TOKENS and LOOPGUARD_APPROVAL_HMAC_SECRET",
+        )
+    try:
+        tokens = json.loads(raw_tokens)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Invalid LOOPGUARD_OPERATOR_TOKENS config: {exc}") from exc
+    if not isinstance(tokens, dict) or not tokens:
+        raise HTTPException(status_code=503, detail="LOOPGUARD_OPERATOR_TOKENS must be a non-empty JSON object")
+
+    rt_db = os.getenv("LOOPGUARD_RUNTIME_DB", "data/runtime_api.db")
+    svc_db = os.getenv("LOOPGUARD_BILLING_DB", "data/billing_service.db")
+    _runtime_container = RuntimeServiceContainer(
+        runtime_db_path=rt_db,
+        billing_db_path=svc_db,
+        operator_tokens={str(k): str(v) for k, v in tokens.items()},
+        approval_hmac_secret=hmac_secret,
+    )
+    return _runtime_container
+
+
+def require_operator_auth(
+    container: RuntimeServiceContainer = Depends(get_runtime_container),
+    x_operator_id: str | None = Header(default=None),
+    x_operator_token: str | None = Header(default=None),
+) -> str:
+    """Enforce operator authentication and authorization at the API boundary."""
+    if not x_operator_id or not x_operator_token:
+        raise HTTPException(status_code=401, detail="Missing operator authentication headers")
+    if x_operator_id not in container.operator_tokens:
+        raise HTTPException(status_code=403, detail="Operator is not authorized")
+    if not container.verify_operator(x_operator_id, x_operator_token):
+        raise HTTPException(status_code=401, detail="Invalid operator credentials")
+    return x_operator_id
+
+
+class IndependentExecuteRequest(BaseModel):
+    task_id: str = Field(min_length=1, max_length=128)
+    task: str = Field(min_length=1, max_length=500)
+    mode: Literal["stuck_loop", "legitimate_pagination", "persistent_outage", "destructive_refund"] = "stuck_loop"
+    account_id: str = Field(default="cust_alpha", min_length=1)
+    amount_cents: int = Field(default=2500, gt=0)
+    max_budget: int = Field(default=6, ge=1, le=50)
+    approval_ttl_seconds: float | None = Field(default=None, gt=0)
+
+
+class ApprovalResumeRequest(BaseModel):
+    approved: bool
+    mode: Literal["stuck_loop", "legitimate_pagination", "persistent_outage", "destructive_refund"] = "destructive_refund"
+    account_id: str = Field(default="cust_alpha", min_length=1)
+    amount_cents: int = Field(default=2500, gt=0)
+    approval_ttl_seconds: float | None = Field(default=None, gt=0)
+    lease_seconds: float = Field(default=30.0, gt=0, le=3600.0)
+
+
+class KillSwitchRequest(BaseModel):
+    reason: str = Field(min_length=1, max_length=300)
+    scope: str = Field(default="global", min_length=1)
+
+
+def _serialize_runtime_result(task_id: str, res: Any, container: RuntimeServiceContainer) -> dict[str, Any]:
+    pending = container.saver.load_session(task_id)
+    pending_view = (
+        {
+            "task_id": pending.get("task_id"),
+            "approval_status": pending.get("approval_status"),
+            "approved_tool": pending.get("approved_tool"),
+            "approved_target": pending.get("approved_target"),
+            "approval_requested_at": pending.get("approval_requested_at"),
+            "approval_expires_at": pending.get("approval_expires_at"),
+            "approved_call_fingerprint": pending.get("approved_call_fingerprint"),
+        }
+        if isinstance(pending, dict)
+        else None
+    )
+    return {
+        "task_id": res.trajectory.task_id,
+        "completed": res.trajectory.completed,
+        "termination_reason": res.trajectory.termination_reason,
+        "approval_status": res.approval_status,
+        "wasted_calls": res.wasted_calls,
+        "interventions": res.trajectory.interventions,
+        "events": [ev.model_dump(mode="json") for ev in res.trajectory.events],
+        "audit_log": list(res.audit_log),
+        "pending_approval": pending_view,
+    }
+
+
+@app.get("/api/v1/health/detailed")
+def detailed_health() -> dict[str, Any]:
+    """Observable health status including model artifact availability and runtime DB status."""
+    model_ok = Path("models/loopguard_policy_v1.joblib").exists()
+    runtime_configured = _runtime_container is not None or bool(
+        os.getenv("LOOPGUARD_OPERATOR_TOKENS") and os.getenv("LOOPGUARD_APPROVAL_HMAC_SECRET")
+    )
+    return {
+        "status": "ok" if model_ok else "degraded",
+        "model_artifact_present": model_ok,
+        "protected_runtime_configured": runtime_configured,
+    }
+
+
+@app.post("/api/v1/tasks/execute")
+def execute_independent_task(
+    req: IndependentExecuteRequest,
+    operator: str = Depends(require_operator_auth),
+    container: RuntimeServiceContainer = Depends(get_runtime_container),
+) -> dict[str, Any]:
+    """Execute an independent customer-billing agent protected by LoopGuard and an external service."""
+    agent = container.make_agent(mode=req.mode, account_id=req.account_id, amount_cents=req.amount_cents)
+    init_tool, init_args = agent.next_call({})
+    available: list[Literal["CONTINUE", "RETRY_MODIFIED", "SWITCH_TOOL", "REPLAN", "ASK_HUMAN", "STOP"]] = [
+        "CONTINUE",
+        "RETRY_MODIFIED",
+        "SWITCH_TOOL",
+        "REPLAN",
+        "ASK_HUMAN",
+        "STOP",
+    ]
+    container.billing_service.persistent_primary_down = req.mode == "persistent_outage"
+    try:
+        res = container.runner.run(
+            task_id=req.task_id,
+            task=req.task,
+            agent=agent,
+            tool_executor=container.billing_service.execute,
+            initial_tool=init_tool,
+            initial_args=init_args,
+            available_actions=available,
+            max_budget=req.max_budget,
+            approval_ttl_seconds=req.approval_ttl_seconds,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"{req.task_id}: {exc}") from exc
+    payload = _serialize_runtime_result(req.task_id, res, container)
+    payload["submitted_by"] = operator
+    return payload
+
+
+@app.get("/api/v1/approvals/pending/{task_id}")
+def get_pending_approval(
+    task_id: str,
+    _operator: str = Depends(require_operator_auth),
+    container: RuntimeServiceContainer = Depends(get_runtime_container),
+) -> dict[str, Any]:
+    """Inspect a persisted pending approval record before approving or rejecting."""
+    pending = container.saver.load_session(task_id)
+    if pending is None:
+        raise HTTPException(status_code=404, detail=f"No pending approval found for task_id='{task_id}'")
+    return {
+        "task_id": pending.get("task_id"),
+        "approval_status": pending.get("approval_status"),
+        "approved_tool": pending.get("approved_tool"),
+        "approved_target": pending.get("approved_target"),
+        "approval_requested_at": pending.get("approval_requested_at"),
+        "approval_expires_at": pending.get("approval_expires_at"),
+        "approved_call_fingerprint": pending.get("approved_call_fingerprint"),
+        "fencing_generation": container.saver.get_fencing_generation(task_id),
+    }
+
+
+@app.post("/api/v1/approvals/{task_id}/resume")
+def resume_approval_endpoint(
+    task_id: str,
+    req: ApprovalResumeRequest,
+    x_operator_token: str | None = Header(default=None),
+    operator: str = Depends(require_operator_auth),
+    container: RuntimeServiceContainer = Depends(get_runtime_container),
+) -> dict[str, Any]:
+    """Authenticate operator and resume a durable pending human approval via SQLite persistence."""
+    agent = container.make_agent(mode=req.mode, account_id=req.account_id, amount_cents=req.amount_cents)
+    try:
+        res = container.runner.resume(
+            task_id,
+            req.approved,
+            agent=agent,
+            tool_executor=container.billing_service.execute,
+            lease_seconds=req.lease_seconds,
+            actor=operator,
+            operator_token=x_operator_token,
+            approval_ttl_seconds=req.approval_ttl_seconds,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"Task session not found: {task_id}") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    payload = _serialize_runtime_result(task_id, res, container)
+    payload["reviewed_by"] = operator
+    return payload
+
+
+@app.post("/api/v1/kill-switch")
+def api_activate_kill_switch(
+    req: KillSwitchRequest,
+    operator: str = Depends(require_operator_auth),
+    container: RuntimeServiceContainer = Depends(get_runtime_container),
+) -> dict[str, Any]:
+    """Activate durable operator kill switch."""
+    return container.runner.activate_kill_switch(reason=req.reason, actor=operator, scope=req.scope)
+
+
+@app.delete("/api/v1/kill-switch")
+def api_deactivate_kill_switch(
+    scope: str = "global",
+    operator: str = Depends(require_operator_auth),
+    container: RuntimeServiceContainer = Depends(get_runtime_container),
+) -> dict[str, Any]:
+    """Deactivate operator kill switch."""
+    container.runner.deactivate_kill_switch(scope=scope)
+    return {"scope": scope, "active": False, "deactivated_by": operator}

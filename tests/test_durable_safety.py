@@ -1097,3 +1097,343 @@ def test_operator_kill_switch_halts_execution_and_cannot_be_overridden(tmp_path:
     assert exec_calls == [1]
     assert res2.trajectory.termination_reason == "killed_by_operator"
     runner2.deactivate_kill_switch()
+
+
+# ---------------------------------------------------------------------------
+# LG-12, LG-13, LG-14, LG-15, LG-16: Process Race, Crash Matrix & Contention
+# ---------------------------------------------------------------------------
+
+
+class _MpResumeAgent:
+    def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        return "execute_sensitive_action", {"target_id": "acc_mp_race"}
+
+    def apply_recovery(
+        self,
+        action: str,
+        suggested_args: dict[str, Any] | None = None,
+        suggested_tool: str | None = None,
+    ) -> None:
+        pass
+
+
+def _mp_prod_verifier(actor: str, token: str | None) -> bool:
+    return actor == "alice_admin" and token == "prod-tok"
+
+
+def _mp_ledger_executor_factory(ledger_db: str):
+    from examples.external_service_demo import DownstreamLedgerService
+
+    ledger = DownstreamLedgerService(ledger_db)
+
+    def _exec(
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+        fencing_token: int | None = None,
+    ) -> dict[str, Any]:
+        return ledger.execute(tool_name, args, idempotency_key=idempotency_key, fencing_token=fencing_token)
+
+    return _exec
+
+
+def _mp_resume_race_worker(args: tuple[str, str, str, Any]) -> tuple[str, bool, str]:
+    runtime_db, ledger_db, task_id, barrier = args
+    runner = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"execute_sensitive_action"},
+        tool_arg_schemas={"execute_sensitive_action": {"required": ["target_id"], "allowed_keys": ["target_id"]}},
+        authorized_operators={"alice_admin"},
+        operator_token_verifier=_mp_prod_verifier,
+        production_mode=True,
+        use_human_interrupt=True,
+        approval_ttl_seconds=60.0,
+        approval_hmac_secret="mp-race-hmac-secret-1234",
+        durable_db_path=runtime_db,
+    )
+    barrier.wait(timeout=15.0)
+    try:
+        res = runner.resume(
+            task_id,
+            True,
+            agent=_MpResumeAgent(),
+            tool_executor=_mp_ledger_executor_factory(ledger_db),
+            actor="alice_admin",
+            operator_token="prod-tok",
+        )
+        return ("ok", bool(res.trajectory.completed), str(res.approval_status))
+    except Exception as exc:
+        return ("err", False, type(exc).__name__)
+
+
+def test_true_multiprocess_approval_resume_race_exactly_once(tmp_path: Path) -> None:
+    """LG-12: Two independent OS processes racing on resume() yield exactly one approval claim & execution."""
+    import sqlite3
+
+    runtime_db = str(tmp_path / "mp_resume_rt.db")
+    ledger_db = str(tmp_path / "mp_resume_ledger.db")
+    saver = SQLiteCheckpointSaver(runtime_db)
+    runner = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"execute_sensitive_action"},
+        tool_arg_schemas={"execute_sensitive_action": {"required": ["target_id"], "allowed_keys": ["target_id"]}},
+        authorized_operators={"alice_admin"},
+        operator_token_verifier=_mp_prod_verifier,
+        production_mode=True,
+        use_human_interrupt=True,
+        approval_ttl_seconds=60.0,
+        approval_hmac_secret="mp-race-hmac-secret-1234",
+        durable_db_path=runtime_db,
+    )
+    paused = runner.run(
+        task_id="mp_resume_race",
+        task="Purge acc_mp_race",
+        agent=_MpResumeAgent(),
+        tool_executor=_mp_ledger_executor_factory(ledger_db),
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_mp_race"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    assert paused.approval_status == "PENDING_APPROVAL"
+
+    ctx = multiprocessing.get_context("spawn")
+    with multiprocessing.Manager() as mgr:
+        barrier = mgr.Barrier(2)
+        with ctx.Pool(processes=2) as pool:
+            outcomes = pool.map(
+                _mp_resume_race_worker,
+                [
+                    (runtime_db, ledger_db, "mp_resume_race", barrier),
+                    (runtime_db, ledger_db, "mp_resume_race", barrier),
+                ],
+            )
+
+    wins = [o for o in outcomes if o[0] == "ok"]
+    losses = [o for o in outcomes if o[0] == "err"]
+    assert len(wins) == 1, f"Expected exactly 1 winning process, got {outcomes}"
+    assert wins[0] == ("ok", True, "APPROVED")
+    assert len(losses) == 1
+    assert saver.load_session("mp_resume_race") is None
+    assert saver.get_highest_fencing_generation("acc_mp_race") == 1
+
+    conn = sqlite3.connect(ledger_db)
+    try:
+        rows = conn.execute("SELECT resource_id, fencing_generation FROM executed_ops").fetchall()
+        assert len(rows) == 1
+        assert rows[0] == ("acc_mp_race", 1)
+    finally:
+        conn.close()
+
+
+def test_crash_recovery_matrix_across_resume_stages(tmp_path: Path) -> None:
+    """LG-13: Systematic crash-boundary checks from pre-claim through post-commit IN_DOUBT."""
+    from examples.external_service_demo import DownstreamLedgerService
+
+    ledger = DownstreamLedgerService(tmp_path / "crash_ledger.db")
+    commits = [0]
+
+    def _mk_runner(db_file: str) -> LoopGuardLangGraphRunner:
+        return LoopGuardLangGraphRunner(
+            policy=RuleBasedPolicy(),
+            approved_tools={"execute_sensitive_action"},
+            tool_arg_schemas={"execute_sensitive_action": {"required": ["target_id"], "allowed_keys": ["target_id"]}},
+            authorized_operators={"alice_admin"},
+            operator_token_verifier=_mp_prod_verifier,
+            production_mode=True,
+            use_human_interrupt=True,
+            approval_ttl_seconds=60.0,
+            approval_hmac_secret="crash-matrix-hmac-key-123",
+            durable_db_path=db_file,
+        )
+
+    class _CrashAgent:
+        def __init__(self, target: str, fail_on_apply: bool = False) -> None:
+            self.target = target
+            self.fail_on_apply = fail_on_apply
+
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            return "execute_sensitive_action", {"target_id": self.target}
+
+        def apply_recovery(self, action: str, suggested_args: Any = None, suggested_tool: Any = None) -> None:
+            if self.fail_on_apply and action == "ASK_HUMAN":
+                raise RuntimeError("Simulated crash right after approval validation")
+
+    def normal_exec(tool_name: str, args: dict[str, Any], *, idempotency_key: str | None = None, fencing_token: int | None = None) -> dict[str, Any]:
+        commits[0] += 1
+        return ledger.execute(tool_name, args, idempotency_key=idempotency_key, fencing_token=fencing_token)
+
+    # Boundary 1: Crash during resume BEFORE tool dispatch (via RuntimeError after ask_human_node)
+    # Must release claim, keep session PENDING_APPROVAL, allocate 0 fencing, and recover cleanly.
+    db1 = str(tmp_path / "crash_b1.db")
+    r1 = _mk_runner(db1)
+    r1.run(
+        task_id="crash_b1",
+        task="Purge acc_cb1",
+        agent=_CrashAgent("acc_cb1"),
+        tool_executor=normal_exec,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_cb1"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    with pytest.raises(RuntimeError, match="Simulated crash"):
+        _mk_runner(db1).resume(
+            "crash_b1",
+            True,
+            agent=_CrashAgent("acc_cb1", fail_on_apply=True),
+            tool_executor=normal_exec,
+            actor="alice_admin",
+            operator_token="prod-tok",
+        )
+    saver1 = SQLiteCheckpointSaver(db1)
+    assert saver1.load_session("crash_b1") is not None
+    assert saver1.get_highest_fencing_generation("acc_cb1") == 0
+    assert commits[0] == 0
+
+    recovered1 = _mk_runner(db1).resume(
+        "crash_b1",
+        True,
+        agent=_CrashAgent("acc_cb1"),
+        tool_executor=normal_exec,
+        actor="alice_admin",
+        operator_token="prod-tok",
+    )
+    assert recovered1.trajectory.completed is True
+    assert commits[0] == 1
+    assert saver1.get_highest_fencing_generation("acc_cb1") == 1
+
+    # Boundary 2: Crash AFTER downstream commit before LoopGuard receives response -> IN_DOUBT blocks retry
+    db2 = str(tmp_path / "crash_b2.db")
+    r2 = _mk_runner(db2)
+    r2.run(
+        task_id="crash_b2",
+        task="Purge acc_cb2",
+        agent=_CrashAgent("acc_cb2"),
+        tool_executor=normal_exec,
+        initial_tool="execute_sensitive_action",
+        initial_args={"target_id": "acc_cb2"},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+
+    def commit_then_timeout_exec(tool_name: str, args: dict[str, Any], *, idempotency_key: str | None = None, fencing_token: int | None = None) -> dict[str, Any]:
+        ledger.execute(tool_name, args, idempotency_key=idempotency_key, fencing_token=fencing_token)
+        raise TimeoutError("Transport dropped after downstream commit")
+
+    res_in_doubt = _mk_runner(db2).resume(
+        "crash_b2",
+        True,
+        agent=_CrashAgent("acc_cb2"),
+        tool_executor=commit_then_timeout_exec,
+        actor="alice_admin",
+        operator_token="prod-tok",
+    )
+    assert res_in_doubt.trajectory.termination_reason.startswith("uncertain_execution_in_doubt")
+    idem_store = SQLiteIdempotencyStore(db2)
+    fp = SafetyController._call_fingerprint("execute_sensitive_action", {"target_id": "acc_cb2"})
+    assert idem_store.get_state(fp) == "IN_DOUBT"
+    # Blind retry reserve is blocked while IN_DOUBT until explicitly reconciled
+    assert idem_store.reserve(fp) is False
+    assert idem_store.reconcile(fp, succeeded=True) is True
+    assert idem_store.get_state(fp) == "SUCCEEDED"
+
+
+def test_lease_expiry_renewal_and_fencing_contention_lifecycle(tmp_path: Path) -> None:
+    """LG-14: Expired Worker A cannot renew or allocate fencing; Worker B takes over and stale gen rejected."""
+    from examples.external_service_demo import DownstreamLedgerService
+
+    db_file = str(tmp_path / "lg14_contend.db")
+    saver = SQLiteCheckpointSaver(db_file)
+    ledger = DownstreamLedgerService(tmp_path / "lg14_ledger.db")
+    saver.save_session(
+        "contend_1",
+        {
+            "task_id": "contend_1",
+            "approved_target": "acc_lg14",
+            "approval_expires_at": time.time() + 60.0,
+        },
+        status="PENDING_APPROVAL",
+    )
+
+    # Worker A claims short lease and gets gen 1 while valid
+    claim_a = saver.claim_session_for_resume("contend_1", lease_seconds=0.15, allocate_fencing=False)
+    assert claim_a is not None
+    _, tok_a, _ = claim_a
+    gen_a = saver.allocate_fencing_generation("contend_1", tok_a, target_or_args="acc_lg14")
+    assert gen_a == 1
+
+    # Worker A stalls; lease expires
+    time.sleep(0.22)
+    assert saver.renew_lease("contend_1", tok_a, lease_seconds=30.0) is False
+    assert saver.allocate_fencing_generation("contend_1", tok_a, target_or_args="acc_lg14") is None
+
+    # Worker B reclaims and commits with gen 2
+    claim_b = saver.claim_session_for_resume("contend_1", lease_seconds=30.0, allocate_fencing=False)
+    assert claim_b is not None
+    _, tok_b, _ = claim_b
+    gen_b = saver.allocate_fencing_generation("contend_1", tok_b, target_or_args="acc_lg14")
+    assert gen_b == 2
+    res_b = ledger.execute(
+        "execute_sensitive_action",
+        {"target_id": "acc_lg14"},
+        idempotency_key="idem-b-1",
+        fencing_token=gen_b,
+    )
+    assert res_b["observation"]["committed"] is True
+
+    # Stale Worker A late arrival with gen 1 must be rejected downstream
+    res_stale = ledger.execute(
+        "execute_sensitive_action",
+        {"target_id": "acc_lg14"},
+        idempotency_key="idem-a-stale",
+        fencing_token=gen_a,
+    )
+    assert res_stale["observation"]["rejected"] == "stale_fencing_generation"
+    assert "Stale fencing_token" in res_stale["error"]
+
+
+def test_kill_switch_blocks_retry_switch_and_replan_paths(tmp_path: Path) -> None:
+    """LG-16: Kill switch halts execution even when agent/policy would trigger RETRY_MODIFIED/SWITCH_TOOL/REPLAN."""
+    db_file = str(tmp_path / "lg16_paths.db")
+    runner = LoopGuardLangGraphRunner(
+        policy=RuleBasedPolicy(),
+        approved_tools={"search_docs", "alternative_search"},
+        tool_risk_levels={"search_docs": "low", "alternative_search": "low"},
+        use_human_interrupt=False,
+        durable_db_path=db_file,
+    )
+    exec_calls: list[str] = []
+
+    class _LoopAgent:
+        def __init__(self, activate_after_first: bool = True) -> None:
+            self.activate = activate_after_first
+            self.step = 0
+
+        def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            self.step += 1
+            if self.activate and self.step == 2:
+                runner.activate_kill_switch("Halt recovery test", actor="ops_admin", scope="task:ks_recovery_1")
+            return "search_docs", {"query": "loop"}
+
+        def apply_recovery(self, action: str, suggested_args: Any = None, suggested_tool: Any = None) -> None:
+            pass
+
+    def failing_executor(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        exec_calls.append(tool_name)
+        return {"observation": {}, "error": "upstream 503", "progress_delta": 0.0, "task_completed": False}
+
+    res = runner.run(
+        task_id="ks_recovery_1",
+        task="Trigger error then kill switch before recovery step",
+        agent=_LoopAgent(),
+        tool_executor=failing_executor,
+        initial_tool="search_docs",
+        initial_args={"query": "loop"},
+        available_actions=["CONTINUE", "RETRY_MODIFIED", "SWITCH_TOOL", "REPLAN", "STOP"],
+        max_budget=6,
+    )
+    assert exec_calls == ["search_docs"]
+    assert res.trajectory.termination_reason == "killed_by_operator"
+    runner.deactivate_kill_switch(scope="task:ks_recovery_1")

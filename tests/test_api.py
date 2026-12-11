@@ -35,3 +35,229 @@ def test_run_endpoint_adaptive_and_unprotected() -> None:
     data = adaptive.json()
     assert data["completed"] is True
     assert len(data["interventions"]) >= 1
+
+
+def test_independent_agent_and_service_recovery_through_api(tmp_path) -> None:
+    """API-01/API-02/AI-04/AI-05: Independent LangGraph agent & external billing service via API."""
+    from app.main import RuntimeServiceContainer, configure_runtime_container
+
+    rt_db = tmp_path / "api_rt.db"
+    bill_db = tmp_path / "api_bill.db"
+    container = RuntimeServiceContainer(
+        runtime_db_path=rt_db,
+        billing_db_path=bill_db,
+        operator_tokens={"alice_admin": "api-secret-tok"},
+        approval_hmac_secret="api-hmac-secret-999999",
+    )
+    configure_runtime_container(container)
+    headers = {"X-Operator-Id": "alice_admin", "X-Operator-Token": "api-secret-tok"}
+    try:
+        # 1. Stuck pagination loop -> RETRY_MODIFIED recovers to page 2
+        stuck = client.post(
+            "/api/v1/tasks/execute",
+            headers=headers,
+            json={
+                "task_id": "ind_stuck_1",
+                "task": "Fetch all customer invoices",
+                "mode": "stuck_loop",
+                "account_id": "cust_alpha",
+                "max_budget": 6,
+            },
+        )
+        assert stuck.status_code == 200
+        s_data = stuck.json()
+        assert s_data["completed"] is True
+        assert any(iv.get("action") == "RETRY_MODIFIED" for iv in s_data["interventions"])
+
+        # 2. Legitimate advancing pagination completes with 0 interventions
+        legit = client.post(
+            "/api/v1/tasks/execute",
+            headers=headers,
+            json={
+                "task_id": "ind_legit_1",
+                "task": "Paginate invoices cleanly",
+                "mode": "legitimate_pagination",
+                "account_id": "cust_alpha",
+                "max_budget": 6,
+            },
+        )
+        assert legit.status_code == 200
+        l_data = legit.json()
+        assert l_data["completed"] is True
+        assert l_data["interventions"] == []
+
+        # 3. Persistent primary failure -> SWITCH_TOOL to backup ledger recovers cleanly
+        outage = client.post(
+            "/api/v1/tasks/execute",
+            headers=headers,
+            json={
+                "task_id": "ind_outage_1",
+                "task": "Recover invoices during primary outage",
+                "mode": "persistent_outage",
+                "account_id": "cust_alpha",
+                "max_budget": 6,
+            },
+        )
+        assert outage.status_code == 200
+        o_data = outage.json()
+        assert o_data["completed"] is True
+        assert any(iv.get("action") == "SWITCH_TOOL" for iv in o_data["interventions"])
+    finally:
+        configure_runtime_container(None)
+
+
+def test_api_authentication_authorization_and_error_contracts(tmp_path) -> None:
+    """API-04/API-05/SEC-14: Protected routes fail closed without auth or config and leak no secrets."""
+    from app.main import RuntimeServiceContainer, configure_runtime_container
+
+    # Unconfigured runtime fails closed cleanly
+    configure_runtime_container(None)
+    unconf = client.post(
+        "/api/v1/tasks/execute",
+        json={"task_id": "no_cfg", "task": "Test", "mode": "stuck_loop"},
+    )
+    assert unconf.status_code == 503
+
+    container = RuntimeServiceContainer(
+        runtime_db_path=tmp_path / "auth_rt.db",
+        billing_db_path=tmp_path / "auth_bill.db",
+        operator_tokens={"alice_admin": "valid-tok-123"},
+        approval_hmac_secret="api-auth-hmac-secret-1234",
+    )
+    configure_runtime_container(container)
+    try:
+        # Missing headers -> 401
+        assert client.get("/api/v1/approvals/pending/missing_1").status_code == 401
+        # Unauthorized operator -> 403
+        r_403 = client.get(
+            "/api/v1/approvals/pending/missing_1",
+            headers={"X-Operator-Id": "eve_unauth", "X-Operator-Token": "valid-tok-123"},
+        )
+        assert r_403.status_code == 403
+        # Wrong token -> 401 and secret not leaked
+        r_401 = client.get(
+            "/api/v1/approvals/pending/missing_1",
+            headers={"X-Operator-Id": "alice_admin", "X-Operator-Token": "wrong-tok"},
+        )
+        assert r_401.status_code == 401
+        assert "valid-tok-123" not in r_401.text
+        # Missing session -> 404
+        r_404 = client.post(
+            "/api/v1/approvals/does_not_exist/resume",
+            headers={"X-Operator-Id": "alice_admin", "X-Operator-Token": "valid-tok-123"},
+            json={"approved": True},
+        )
+        assert r_404.status_code == 404
+    finally:
+        configure_runtime_container(None)
+
+
+def test_full_api_approval_lifecycle_across_restart_and_kill_switch(tmp_path) -> None:
+    """API-03/API-07/LG-16: Pause -> inspect -> server restart -> approve -> commit once + kill switch."""
+    import sqlite3
+    from app.main import RuntimeServiceContainer, configure_runtime_container
+
+    rt_db = tmp_path / "life_rt.db"
+    bill_db = tmp_path / "life_bill.db"
+    secret_tok = "prod-api-tok-777"
+    hmac_sec = "prod-api-hmac-secret-7777"
+    headers = {"X-Operator-Id": "alice_admin", "X-Operator-Token": secret_tok}
+
+    def _mk_container() -> RuntimeServiceContainer:
+        return RuntimeServiceContainer(
+            runtime_db_path=rt_db,
+            billing_db_path=bill_db,
+            operator_tokens={"alice_admin": secret_tok},
+            approval_hmac_secret=hmac_sec,
+        )
+
+    configure_runtime_container(_mk_container())
+    try:
+        # 1. Submit destructive refund -> pauses BEFORE writing to refunds SQLite table
+        paused = client.post(
+            "/api/v1/tasks/execute",
+            headers=headers,
+            json={
+                "task_id": "refund_api_1",
+                "task": "Refund cust_alpha $25",
+                "mode": "destructive_refund",
+                "account_id": "cust_alpha",
+                "amount_cents": 2500,
+                "max_budget": 4,
+            },
+        )
+        assert paused.status_code == 200
+        p_body = paused.json()
+        assert p_body["approval_status"] == "PENDING_APPROVAL"
+        assert p_body["pending_approval"]["approved_tool"] == "issue_customer_refund"
+
+        conn = sqlite3.connect(bill_db)
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM refunds").fetchone()[0] == 0
+        finally:
+            conn.close()
+
+        # 2. Inspect pending approval endpoint
+        insp = client.get("/api/v1/approvals/pending/refund_api_1", headers=headers)
+        assert insp.status_code == 200
+        assert insp.json()["approved_target"] == "cust_alpha"
+
+        # 3. Simulate full server restart with fresh RuntimeServiceContainer against same SQLite DBs
+        configure_runtime_container(_mk_container())
+
+        resumed = client.post(
+            "/api/v1/approvals/refund_api_1/resume",
+            headers=headers,
+            json={
+                "approved": True,
+                "mode": "destructive_refund",
+                "account_id": "cust_alpha",
+                "amount_cents": 2500,
+            },
+        )
+        assert resumed.status_code == 200
+        r_body = resumed.json()
+        assert r_body["completed"] is True
+        assert r_body["approval_status"] == "APPROVED"
+        assert secret_tok not in resumed.text and hmac_sec not in resumed.text
+
+        # Exactly 1 refund row committed downstream with fencing_generation=1
+        conn = sqlite3.connect(bill_db)
+        try:
+            rows = conn.execute("SELECT resource_id, amount_cents, fencing_generation FROM refunds").fetchall()
+            assert rows == [("cust_alpha", 2500, 1)]
+        finally:
+            conn.close()
+
+        # Replay attempt fails cleanly with 404
+        replay = client.post(
+            "/api/v1/approvals/refund_api_1/resume",
+            headers=headers,
+            json={"approved": True, "mode": "destructive_refund"},
+        )
+        assert replay.status_code == 404
+
+        # 4. Kill switch via API halts new tasks immediately until deactivated
+        ks_on = client.post(
+            "/api/v1/kill-switch",
+            headers=headers,
+            json={"reason": "Emergency incident halt", "scope": "global"},
+        )
+        assert ks_on.status_code == 200 and ks_on.json()["active"] is True
+        blocked = client.post(
+            "/api/v1/tasks/execute",
+            headers=headers,
+            json={"task_id": "ks_api_1", "task": "Should halt", "mode": "stuck_loop"},
+        )
+        assert blocked.status_code == 200
+        assert blocked.json()["termination_reason"] == "killed_by_operator"
+        assert blocked.json()["completed"] is False
+
+        ks_off = client.delete("/api/v1/kill-switch?scope=global", headers=headers)
+        assert ks_off.status_code == 200 and ks_off.json()["active"] is False
+
+        health = client.get("/api/v1/health/detailed")
+        assert health.status_code == 200
+        assert health.json()["protected_runtime_configured"] is True
+    finally:
+        configure_runtime_container(None)

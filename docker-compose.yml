@@ -1,12 +1,4 @@
 services:
-  dashboard:
-    build: .
-    ports:
-      - "8501:8501"
-    command: streamlit run app/dashboard.py --server.port=8501 --server.address=0.0.0.0
-    env_file:
-      - .env.example
-
   api:
     build: .
     ports:
@@ -14,3 +6,35 @@ services:
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000
     env_file:
       - .env.example
+    environment:
+      - LOOPGUARD_RUNTIME_DB=/app/data/runtime_api.db
+      - LOOPGUARD_BILLING_DB=/app/data/billing_service.db
+    volumes:
+      - loopguard_data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/detailed', timeout=5)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  dashboard:
+    build: .
+    ports:
+      - "8501:8501"
+    command: streamlit run app/dashboard.py --server.port=8501 --server.address=0.0.0.0
+    env_file:
+      - .env.example
+    environment:
+      - LOOPGUARD_RUNTIME_DB=/app/data/runtime_api.db
+      - LOOPGUARD_BILLING_DB=/app/data/billing_service.db
+    volumes:
+      - loopguard_data:/app/data
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  loopguard_data:

@@ -355,8 +355,13 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
 
     @staticmethod
     def _validate_lease_seconds(lease_seconds: float) -> None:
-        if lease_seconds <= 0 or lease_seconds > 3600:
-            raise ValueError("lease_seconds must be in (0, 3600]")
+        if (
+            isinstance(lease_seconds, bool)
+            or not math.isfinite(lease_seconds)
+            or lease_seconds <= 0
+            or lease_seconds > 3600
+        ):
+            raise ValueError("lease_seconds must be a finite number in (0, 3600]")
 
     @staticmethod
     def canonical_resource_id(target_or_args: dict[str, Any] | str | None) -> str:
@@ -426,7 +431,14 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                     conn.execute("ROLLBACK")
                     return None
                 status, cur_tok, cur_exp, sess_json = row
-                if status != "RESUMING" or cur_tok != lease_token or cur_exp is None or float(cur_exp) < now:
+                cur_exp_ok, cur_exp_val = parse_persisted_expiry(cur_exp)
+                if (
+                    status != "RESUMING"
+                    or cur_tok != lease_token
+                    or not cur_exp_ok
+                    or cur_exp_val is None
+                    or cur_exp_val < now
+                ):
                     conn.execute("ROLLBACK")
                     return None
                 sess_payload = json.loads(sess_json)
@@ -485,6 +497,7 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
         fencing_scope: str | None = None,
         allocate_fencing: bool = True,
         approval_ttl_override_expires_at: float | None = None,
+        require_approval_expiry: bool = False,
     ) -> tuple[dict[str, Any], str, int] | None:
         """Atomically claim PENDING_APPROVAL (or expired RESUMING) and allocate fencing ONLY for valid approvals."""
         self._validate_lease_seconds(lease_seconds)
@@ -514,6 +527,8 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                 sess_payload = json.loads(sess_json)
                 created_ok, created_exp_val = parse_persisted_expiry(sess_payload.get("approval_expires_at"))
                 override_ok, override_exp_val = parse_persisted_expiry(approval_ttl_override_expires_at)
+                mandatory_expiry = bool(require_approval_expiry or sess_payload.get("require_approval_expiry"))
+                is_missing_mandatory_exp = mandatory_expiry and created_exp_val is None
                 is_malformed_exp = (not created_ok) or (not override_ok)
                 if created_exp_val is not None and override_exp_val is not None:
                     eff_exp: float | None = min(created_exp_val, override_exp_val)
@@ -521,7 +536,7 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                     eff_exp = created_exp_val if created_exp_val is not None else override_exp_val
                 is_expired = eff_exp is not None and now > eff_exp
 
-                if allocate_fencing and not is_expired and not is_malformed_exp:
+                if allocate_fencing and not is_expired and not is_malformed_exp and not is_missing_mandatory_exp:
                     eff_scope = self._resolve_fencing_scope(task_id, sess_payload, fencing_scope)
                     conn.execute(
                         "INSERT INTO lg_resource_fences(fencing_scope, highest_generation) VALUES(?, 1) "
@@ -628,7 +643,7 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                 conn.close()
 
     def verify_lease(self, task_id: str, lease_token: str) -> bool:
-        """Return True iff task_id is still RESUMING under lease_token and unexpired."""
+        """Return True iff task_id is still RESUMING under lease_token and has valid unexpired lease_expires_at."""
         now = time.time()
         with self._lock:
             conn = self._connect()
@@ -640,17 +655,19 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                 if row is None:
                     return False
                 status, cur_tok, cur_exp = row
+                cur_exp_ok, cur_exp_val = parse_persisted_expiry(cur_exp)
                 return (
                     status == "RESUMING"
                     and cur_tok == lease_token
-                    and cur_exp is not None
-                    and float(cur_exp) >= now
+                    and cur_exp_ok
+                    and cur_exp_val is not None
+                    and cur_exp_val >= now
                 )
             finally:
                 conn.close()
 
     def renew_lease(self, task_id: str, lease_token: str, lease_seconds: float = 30.0) -> bool:
-        """Extend an active lease_token if it is still valid and owned by this worker."""
+        """Extend an active lease_token iff persisted lease_expires_at is valid, finite, and unexpired."""
         self._validate_lease_seconds(lease_seconds)
         now = time.time()
         new_exp = now + lease_seconds
@@ -658,10 +675,28 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT status, lease_token, lease_expires_at FROM lg_approval_sessions WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("ROLLBACK")
+                    return False
+                status, cur_tok, cur_exp = row
+                cur_exp_ok, cur_exp_val = parse_persisted_expiry(cur_exp)
+                if (
+                    status != "RESUMING"
+                    or cur_tok != lease_token
+                    or not cur_exp_ok
+                    or cur_exp_val is None
+                    or cur_exp_val < now
+                ):
+                    conn.execute("ROLLBACK")
+                    return False
                 cur = conn.execute(
                     "UPDATE lg_approval_sessions SET lease_expires_at = ? "
-                    "WHERE task_id = ? AND status = 'RESUMING' AND lease_token = ? AND lease_expires_at >= ?",
-                    (new_exp, task_id, lease_token, now),
+                    "WHERE task_id = ? AND status = 'RESUMING' AND lease_token = ?",
+                    (new_exp, task_id, lease_token),
                 )
                 changed = cur.rowcount > 0
                 conn.execute("COMMIT")
