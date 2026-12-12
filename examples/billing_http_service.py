@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import os
 import time
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException
@@ -13,24 +14,42 @@ from pydantic import BaseModel, Field
 
 from examples.independent_agent import IndependentBillingService
 
-app = FastAPI(title="Independent Billing HTTP Service", version="1.0.0")
 _service: IndependentBillingService | None = None
-_PLACEHOLDER_PREFIXES = ("replace-with-", "your_", "changeme")
+_PLACEHOLDER_PREFIXES = ("replace-with-", "replace_", "your_", "your-", "changeme", "placeholder", "example-")
+_WEAK_EXACT_SECRETS = {"secret", "password", "changeme", "placeholder", "example", "dummy", "test", "admin", "token"}
 
 
 def _is_placeholder_secret(val: str) -> bool:
     low = val.strip().lower()
-    return (not low) or any(low.startswith(p) for p in _PLACEHOLDER_PREFIXES)
+    return (not low) or (low in _WEAK_EXACT_SECRETS) or any(low.startswith(p) for p in _PLACEHOLDER_PREFIXES)
+
+
+def _validate_billing_token_config() -> str:
+    expected = os.getenv("LOOPGUARD_BILLING_SERVICE_TOKEN", "").strip()
+    if _is_placeholder_secret(expected) or len(expected.encode("utf-8")) < 16:
+        raise RuntimeError(
+            "Billing service requires non-placeholder LOOPGUARD_BILLING_SERVICE_TOKEN (>= 16 bytes)"
+        )
+    return expected
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    """Fail startup cleanly in strict production mode when billing token is unconfigured."""
+    if os.getenv("LOOPGUARD_STRICT_STARTUP", "0") == "1":
+        _validate_billing_token_config()
+    yield
+
+
+app = FastAPI(title="Independent Billing HTTP Service", version="1.0.0", lifespan=_lifespan)
 
 
 def require_service_auth(x_service_token: str | None = Header(default=None)) -> None:
     """Enforce internal service-to-service authentication via X-Service-Token."""
-    expected = os.getenv("LOOPGUARD_BILLING_SERVICE_TOKEN", "").strip()
-    if _is_placeholder_secret(expected) or len(expected.encode("utf-8")) < 16:
-        raise HTTPException(
-            status_code=503,
-            detail="Billing service requires non-placeholder LOOPGUARD_BILLING_SERVICE_TOKEN (>= 16 bytes)",
-        )
+    try:
+        expected = _validate_billing_token_config()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     if not x_service_token:
         raise HTTPException(status_code=401, detail="Missing X-Service-Token header")
     if not hmac.compare_digest(x_service_token.encode("utf-8"), expected.encode("utf-8")):

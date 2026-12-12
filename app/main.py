@@ -33,6 +33,8 @@ from simulator.scenarios import SCENARIO_FAMILIES, generate_scenario
 async def _lifespan(_app: FastAPI):
     """Fail startup cleanly when LOOPGUARD_STRICT_STARTUP=1 and flush SQLite WAL on shutdown."""
     if os.getenv("LOOPGUARD_STRICT_STARTUP", "0") == "1":
+        if os.getenv("LOOPGUARD_DISABLE_LEGACY_DEMO", "0") != "1":
+            raise RuntimeError("LOOPGUARD_STRICT_STARTUP=1 requires LOOPGUARD_DISABLE_LEGACY_DEMO=1")
         get_runtime_container()
     try:
         yield
@@ -301,12 +303,13 @@ class RuntimeServiceContainer:
 
 _runtime_container: RuntimeServiceContainer | None = None
 
-_PLACEHOLDER_PREFIXES = ("replace-with-", "your_", "changeme")
+_PLACEHOLDER_PREFIXES = ("replace-with-", "replace_", "your_", "your-", "changeme", "placeholder", "example-")
+_WEAK_EXACT_SECRETS = {"secret", "password", "changeme", "placeholder", "example", "dummy", "test", "admin", "token"}
 
 
 def _is_placeholder_secret(val: str) -> bool:
     low = val.strip().lower()
-    return (not low) or any(low.startswith(p) for p in _PLACEHOLDER_PREFIXES)
+    return (not low) or (low in _WEAK_EXACT_SECRETS) or any(low.startswith(p) for p in _PLACEHOLDER_PREFIXES)
 
 
 def configure_runtime_container(container: RuntimeServiceContainer | None) -> None:

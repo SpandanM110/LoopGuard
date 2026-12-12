@@ -1671,7 +1671,7 @@ def test_audit_free_text_redaction_and_atomic_sqlite_rollback(
         "nested": [{"password": "pw_val", "note": "secret=inline_nested_pw"}],
     }
     clean = redact_audit_payload(raw)
-    serialized = json_str = str(clean)
+    json_str = str(clean)
     for leaked in (
         "supersecret_abc123",
         "another_tok_456",

@@ -139,7 +139,8 @@ def _run_three_way(family: str, seed: int) -> dict[str, Any]:
 
 st.title("LoopGuard: Adaptive Runtime Recovery & Safety")
 st.caption(
-    "Trajectory-aware recovery policies + fail-closed authorization, action-bound HITL approval, fencing generations, and kill switch."
+    "Unauthenticated single-host demonstration console (isolated sandbox DB; cannot bypass protected `/api/v1/*` API auth). "
+    "Bind to `127.0.0.1:8501` or place behind an authenticated TLS reverse proxy."
 )
 
 view = st.segmented_control(
@@ -217,7 +218,7 @@ if view == "Live 3-Policy Comparison":
         (f"Outcome-Supervised Adaptive (v{policy_obj.model_version})", adaptive),
     ]
 
-    for col, (label, res) in zip(cols, panels):
+    for col, (label, res) in zip(cols, panels, strict=True):
         with col:
             with st.container(border=True):
                 st.markdown(f"#### {label}")

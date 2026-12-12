@@ -12,7 +12,7 @@ from loopguard.features.extractor import FeatureExtractor
 from loopguard.monitoring.progress import DeterministicProgressEvaluator
 from loopguard.monitoring.trajectory import TrajectoryRecorder
 from loopguard.policy.rule_policy import RuleBasedPolicy
-from loopguard.schemas import ProgressFeatures, RecoveryAction, Trajectory
+from loopguard.schemas import RecoveryAction
 from simulator.agents import ScriptedScenarioAgent
 from simulator.scenarios import SCENARIO_FAMILIES, ScenarioSpec, generate_scenario
 from simulator.tools import MockToolSuite

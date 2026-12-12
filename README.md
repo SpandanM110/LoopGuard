@@ -83,20 +83,21 @@ The deterministic simulator ([`simulator/scenarios.py`](simulator/scenarios.py))
 
 ## Quickstart
 
-### 1. Clone and set up the environment
+### 1. Clone and set up the environment (**Python 3.12**)
 
 ```powershell
 git clone https://github.com/SpandanM110/LoopGuard.git
 cd LoopGuard
 python -m venv .venv
 .venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+pip install -r requirements-lock.txt
 pip install -e . --no-deps
 ```
 
-### 2. Run the test suite
+### 2. Run the verification checks
 
 ```powershell
+pip check
 pytest -v
 ```
 
@@ -127,25 +128,29 @@ python -m training.evaluate_model
 # 480-task benchmark (40 seeds × 12 families) & ablation studies
 python -m loopguard.evaluation.ablation --cases-per-family 40 --start-seed 100
 
-# Protected production Compose stack (billing stays internal; .env required)
-cp .env.example .env
-# Populate non-placeholder secrets in .env (including LOOPGUARD_BILLING_SERVICE_TOKEN)
+# Production Compose stack (.env.production.example fails closed until real secrets are generated)
+cp .env.production.example .env
+# Replace placeholder secrets in .env (including LOOPGUARD_APPROVAL_HMAC_SECRET, LOOPGUARD_OPERATOR_TOKENS, LOOPGUARD_BILLING_SERVICE_TOKEN)
 docker compose up --build
+# Headless production (omits unauthenticated dashboard UI unless '--profile demo' is specified):
+# docker compose -f docker-compose.yml -f docker-compose.prod.yml up --build
 
-# FastAPI runtime service (dev standalone)
+# FastAPI runtime service (dev standalone via dev-only .env.example)
 uvicorn app.main:app --reload
 
-# Streamlit demonstration dashboard
+# Streamlit demonstration dashboard (unauthenticated single-host demo UI; keep on 127.0.0.1 or behind auth proxy)
 streamlit run app/dashboard.py
 ```
 
-### 6. Adaption Adaptive Data & AutoScientist SFT *(Optional Cloud Training)*
+### 6. Adaption Adaptive Data, AutoScientist SFT & Opt-In Hosted Policy *(Optional)*
 
 Set `ADAPTION_API_KEY` in `.env` (see [`.env.example`](.env.example)), then upload the dataset and launch AutoScientist:
 
 ```powershell
 python -m training.run_adaption
 ```
+
+Hosted runtime inference via `AdaptionLLMPolicy` is **disabled by default** (`LOOPGUARD_ALLOW_HOSTED_POLICY=false`) even if `ADAPTION_API_KEY` is present. When explicitly opted in (`LOOPGUARD_ALLOW_HOSTED_POLICY=true`), `prepare_hosted_policy_payload()` sends only allowlisted task/step summaries, scrubbed arguments, and numeric features (omitting raw `observation` payloads); operators remain responsible for reviewing Adaption data-retention terms before enabling it.
 
 ---
 
@@ -173,9 +178,9 @@ Evaluated using [`benchmarks/benchmark_config.yaml`](benchmarks/benchmark_config
   - Hosted `AdaptionLLMPolicy` (`gemma-4-26b-a4b-it`, 12 tasks across 12 families): **83.33%** TCR, **0.00%** FIR
   - Adaption AutoScientist SFT (`Qwen/Qwen3.5-2B`, 1,427 rows): **succeeded** (`3/3` iterations, `best_win_rate: 0.564`; metadata in [`models/adaption_run.json`](models/adaption_run.json))
 
-### 480-Task Benchmark Across 12 Scenario Families (Unseen Seeds 100–139)
+### 480-Task Benchmark Across 12 Synthetic Scenario Families (Unseen Seeds `100`–`139`)
 
-Evaluated inside the scenario-agnostic LangGraph runtime with **bounded 2-step recovery-window attribution** (`40` matched seeds × `12` scenario families = `480` tasks per configuration, [`benchmarks/results/p2_480_benchmark.json`](benchmarks/results/p2_480_benchmark.json)):
+Evaluated inside the scenario-agnostic LangGraph runtime using **bounded 2-step recovery-window attribution** (`progress_delta > 0` within `(step, step + 2]` for `RSR`; `STOP` tracked separately as `Safe Termination Rate`) across `40` matched seeds × `12` synthetic simulator families = `480` tasks per configuration ([`benchmarks/results/p2_480_benchmark.json`](benchmarks/results/p2_480_benchmark.json), generating commit [`8226317`](https://github.com/SpandanM110/LoopGuard/commit/8226317feaeaa8d946214b7e3f56472936ed6f79)):
 
 | Metric | Unprotected | Rule-Based | Rule-Imitation | Counterfactual Outcome-Supervised |
 |---|---:|---:|---:|---:|
@@ -187,14 +192,14 @@ Evaluated inside the scenario-agnostic LangGraph runtime with **bounded 2-step r
 | Wasted Call Reduction (WCR) | — | 66.67% | 52.71% | **83.72%** |
 | False Intervention Rate (FIR) | 0.00% | 12.50% | 12.50% | **0.00%** |
 
-- **Unseen Generalization & Cross-Family Reality Check:** On 40 tasks with unseen tool names & schemas ([`benchmarks/results/unseen_generalization.json`](benchmarks/results/unseen_generalization.json)), Counterfactual Outcome-Supervised achieves **50.00%** TCR (`[35.20%, 64.80%]` Wilson 95% CI, `0` false interventions, `170` wasted calls), matching `RuleBasedPolicy` (`50.00%`, `100` wasted). Across 12 Leave-One-Family-Out splits (3 seeds; [`benchmarks/results/leave_one_family_out.json`](benchmarks/results/leave_one_family_out.json)), the deployed full policy averages **21.42%** macro LOFO accuracy with **OOD ECE = 0.6841** (`39.68%` numeric-only, `37.50%` balanced domain-agnostic), while `numeric_only` performs worse on known runtime tasks (`86.67%` vs. `100.00%`) and matches at `50.00%` unseen TCR. Because cross-family transfer and L2FO (`0/82`) remain limited and synthetic simulator results do not establish universal production guarantees, `RuleBasedPolicy` remains the default baseline for unseen domains and `SafetyController` / `PolicyValidator` guardrails stay mandatory ([`LIMITATIONS.md`](LIMITATIONS.md), [`EXPERIMENTS.md`](EXPERIMENTS.md)).
-- **Runtime Safety, Service Boundary & HITL Architecture:**
+- **Paired Unseen-Schema & Cross-Family Reality Check *(Read Alongside the 100% Synthetic Result)*:** On 40 tasks with unseen tool names & schemas ([`benchmarks/results/unseen_generalization.json`](benchmarks/results/unseen_generalization.json)), Counterfactual Outcome-Supervised achieves **50.00%** TCR (`[35.20%, 64.80%]` Wilson 95% CI, `0` false interventions, `170` wasted calls), matching `RuleBasedPolicy` (`50.00%`, `100` wasted). Across 12 Leave-One-Family-Out splits (3 seeds; [`benchmarks/results/leave_one_family_out.json`](benchmarks/results/leave_one_family_out.json)), the deployed full policy averages **21.42%** macro LOFO accuracy with **OOD ECE = 0.6841** (`39.68%` numeric-only, `37.50%` balanced domain-agnostic), while `numeric_only` performs worse on known runtime tasks (`86.67%` vs. `100.00%`) and matches at `50.00%` unseen TCR. Because cross-family transfer and L2FO (`0/82`) remain limited and synthetic simulator results do not establish universal production guarantees, `RuleBasedPolicy` remains the default baseline for unseen domains and `SafetyController` / `PolicyValidator` guardrails stay mandatory ([`LIMITATIONS.md`](LIMITATIONS.md), [`EXPERIMENTS.md`](EXPERIMENTS.md)).
+- **Runtime Safety, Privacy, Deployment & Ingress Summary:**
   - `SQLiteCheckpointSaver` ([`loopguard/adapters/durable_checkpoint.py`](loopguard/adapters/durable_checkpoint.py)) implements the full LangGraph `BaseCheckpointSaver` contract (`put()` returns `RunnableConfig`, WAL-backed checkpointing, `lg_task_registry` duplicate/conflict tracking, and `lg_approval_sessions`), atomic state + `lg_audit_log` commits inside `BEGIN IMMEDIATE` transactions, and recursive + regex free-text secret scrubbing via `redact_audit_payload()`.
-  - `examples/billing_http_service.py` enforces constant-time `X-Service-Token` (`LOOPGUARD_BILLING_SERVICE_TOKEN` >= 16 bytes) across `/tools/execute` and `/refunds/{resource_id}`, while production [`docker-compose.yml`](docker-compose.yml) keeps `billing` internal-only without host ports (opt-in local port `127.0.0.1:8001:8001` lives only in [`docker-compose.dev.yml`](docker-compose.dev.yml)).
-  - Protected `/api/v1/*` routes (`app/main.py`) enforce `X-Operator-Id` / `X-Operator-Token`, idempotent/conflicting `task_id` detection (`409` on parameter mismatch or active execution), separate liveness (`/health`, `/api/v1/health/live`) and readiness (`/api/v1/health/ready`, `503` when credentials, model, local DB, or remote billing HTTP health fail), graceful lifespan WAL flush, and `LOOPGUARD_DISABLE_LEGACY_DEMO=1` isolation.
-  - `production_mode=True` fails closed unless `strict_tool_authorization=True`, non-empty `approved_tools`, `require_tool_arg_schemas=True` with schemas for every approved tool, `use_human_interrupt=True`, `durable_db_path`, `authorized_operators`, `operator_token_verifier`, and finite positive `approval_ttl_seconds` are configured; `IN_DOUBT` uncertain-outcome protection, resource-scoped monotonic `fencing_generation`, keyed HMAC-SHA256 approval integrity, and operator kill switches halt execution fail closed.
+  - `examples/billing_http_service.py` enforces constant-time `X-Service-Token` (`LOOPGUARD_BILLING_SERVICE_TOKEN` >= 16 bytes) and `LOOPGUARD_STRICT_STARTUP=1` fail-closed startup, while [`docker-compose.yml`](docker-compose.yml) keeps `billing` internal-only (`127.0.0.1:8001:8001` only in [`docker-compose.dev.yml`](docker-compose.dev.yml)) and restricts the unauthenticated Streamlit `dashboard` strictly to `127.0.0.1:8501:8501` without `.env` or runtime DB mounts ([`docker-compose.prod.yml`](docker-compose.prod.yml) excludes it behind `--profile demo`). Treat `dashboard` strictly as a demonstration surface unless fronted by an authenticated TLS reverse proxy.
+  - Protected `/api/v1/*` routes (`app/main.py`) enforce `X-Operator-Id` / `X-Operator-Token`, `LOOPGUARD_STRICT_STARTUP=1` (requiring `LOOPGUARD_DISABLE_LEGACY_DEMO=1` and non-placeholder [`.env.production.example`](.env.production.example) secrets), duplicate/conflict `task_id` detection (`409`), separate liveness/readiness probes, graceful lifespan WAL flush, and TLS/rate/size-limit ingress expectations ([`SECURITY.md`](SECURITY.md)).
+  - Hosted inference (`AdaptionLLMPolicy`) is strictly opt-in (`LOOPGUARD_ALLOW_HOSTED_POLICY=false` default) and strips/redacts outbound fields via `prepare_hosted_policy_payload()` without exposing raw exception strings or raw observations.
 
-See [`BENCHMARK.md`](BENCHMARK.md), [`EXPERIMENTS.md`](EXPERIMENTS.md), [`SECURITY.md`](SECURITY.md), [`SECURITY_TEST_MATRIX.md`](SECURITY_TEST_MATRIX.md), [`EXECUTOR_CONTRACT.md`](EXECUTOR_CONTRACT.md), [`DEPLOYMENT_VALIDATION.md`](DEPLOYMENT_VALIDATION.md), [`ISSUE_REGISTER.md`](ISSUE_REGISTER.md), and [`LIMITATIONS.md`](LIMITATIONS.md) for full contracts, deployment evidence, test traceability, and limits.
+See [`BENCHMARK.md`](BENCHMARK.md), [`EXPERIMENTS.md`](EXPERIMENTS.md), [`SECURITY.md`](SECURITY.md), [`SECURITY_TEST_MATRIX.md`](SECURITY_TEST_MATRIX.md), [`EXECUTOR_CONTRACT.md`](EXECUTOR_CONTRACT.md), [`DEPLOYMENT_VALIDATION.md`](DEPLOYMENT_VALIDATION.md), [`RELEASE_RUNBOOK.md`](RELEASE_RUNBOOK.md), [`ISSUE_REGISTER.md`](ISSUE_REGISTER.md), and [`LIMITATIONS.md`](LIMITATIONS.md) for contracts, deployment evidence, clean-checkout runbook, test traceability, and limits.
 
 ---
 
@@ -215,13 +220,17 @@ LoopGuard/
 ├── SECURITY_TEST_MATRIX.md
 ├── LICENSE
 ├── Dockerfile
-├── .dockerignore                  # Excludes .env, .venv, .git, and runtime DBs from Docker image context
-├── docker-compose.yml             # Production Compose (internal billing, API, dashboard via .env)
-├── docker-compose.dev.yml         # Opt-in loopback port override for local billing debug (127.0.0.1:8001)
 ├── pyproject.toml
 ├── requirements.txt
 ├── requirements-lock.txt
-├── .env.example
+├── requirements-ci.txt            # Pinned ruff & pip-audit versions for CI release checks
+├── .env.example                   # Development-only environment template (never use directly in prod)
+├── .env.production.example        # Fail-closed production environment template
+├── .dockerignore                  # Excludes .env, .venv, .git, and runtime DBs from Docker image context
+├── docker-compose.yml             # Single-host Compose (internal billing, loopback dashboard 127.0.0.1:8501)
+├── docker-compose.dev.yml         # Opt-in loopback port override for local billing debug (127.0.0.1:8001)
+├── docker-compose.prod.yml        # Headless production override (excludes unauthenticated dashboard behind 'demo' profile)
+├── RELEASE_RUNBOOK.md             # Repeatable clean-checkout setup, Docker verification & 3-run demo runbook
 ├── app/
 │   ├── main.py                    # FastAPI protected /api/v1/* + legacy demo isolation + readiness probes
 │   └── dashboard.py               # Streamlit showcase (3-policy live comparison, HITL/kill-switch, benchmarks)

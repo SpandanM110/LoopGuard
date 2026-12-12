@@ -7,7 +7,7 @@ name = "loopguard"
 version = "0.1.0"
 description = "Adaptive Runtime Recovery for AI Agents"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12,<3.13"
 dependencies = [
     "langgraph>=0.2.0",
     "langchain-core>=0.3.0",
@@ -31,6 +31,22 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+# Long prompts, URL literals, and structured test payloads intentionally exceed 120 chars cleanly.
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# FastAPI parameter injection idiomatic pattern: Depends() / Header() in function defaults
+"app/main.py" = ["B008"]
+"examples/billing_http_service.py" = ["B008"]
+# Required so `streamlit run app/dashboard.py` works from repo root without editable install
+"app/dashboard.py" = ["E402"]
 
 [tool.setuptools.packages.find]
 include = ["loopguard*"]

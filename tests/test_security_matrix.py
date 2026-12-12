@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest as _pytest
+
 from loopguard.adapters.langgraph_adapter import LoopGuardLangGraphRunner
 from loopguard.policy.model_policy import LearnedModelPolicy
 from loopguard.policy.rule_policy import RuleBasedPolicy
@@ -1676,9 +1678,6 @@ def test_signed_approval_restart_without_secret_fails_closed(tmp_path: Path) -> 
     assert saver.get_highest_fencing_generation("acc_dg_unsigned") == 1
 
 
-import pytest as _pytest
-
-
 @_pytest.mark.parametrize(
     "bad_ttl",
     [float("nan"), float("inf"), float("-inf"), 0.0, -1.0, True],
@@ -2493,6 +2492,185 @@ def test_changing_tool_schemas_fail_closed(tmp_path: Path) -> None:
     )
     assert r3.trajectory.termination_reason.startswith("blocked_invalid_arguments")
     assert len(exec_calls) == 0
+
+
+def test_hosted_policy_opt_in_outbound_redaction_and_fallback(monkeypatch) -> None:
+    """LG-26: Hosted inference is opt-in, allowlists/redacts outbound fields, and fails safe without leaking errors."""
+    import json
+    from types import SimpleNamespace
+    from loopguard.policy.adaption_policy import AdaptionLLMPolicy, prepare_hosted_policy_payload
+    from loopguard.schemas import ToolEvent
+
+    # 1. Disabled by default even when ADAPTION_API_KEY is present
+    monkeypatch.setenv("ADAPTION_API_KEY", "sk-real-looking-adaption-key-123456")
+    monkeypatch.delenv("LOOPGUARD_ALLOW_HOSTED_POLICY", raising=False)
+    default_policy = AdaptionLLMPolicy(api_key="sk-direct-key-123456")
+    assert default_policy.allow_hosted_inference is False
+    assert default_policy.client is None
+
+    traj = Trajectory(
+        task_id="lg26_task",
+        task="Sync account with Bearer my-task-bearer-secret-99 and sk-tasksecret12345678",
+        events=[
+            ToolEvent(
+                event_id="ev_1",
+                task_id="lg26_task",
+                step=1,
+                tool_name="fetch_account",
+                arguments={
+                    "account_id": "acc_7",
+                    "fencing_token": 4,
+                    "api_key": "super-secret-arg-key",
+                    "nested": {
+                        "password": "nested-db-password",
+                        "cookie": "session=abc",
+                        "token": "nested-bearer-tok",
+                        "header": "x-operator-token: super-op-secret-value",
+                    },
+                },
+                observation={"raw_secret_blob": "SHOULD_NEVER_BE_SENT", "private_jwt": "eyJhbGciOiJIUzI1NiJ9.payload.sig"},
+                observation_summary="Fetched user email with Authorization: Bearer obs-secret-token-44 and eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
+                observation_hash="obs_hash_1",
+                error="Upstream error https://user:urlpass@api.example.com failed with pt_live_0305e31910579d8655ec7cee2f20f3e81cd4faa3",
+                progress_delta=0.0,
+            )
+        ],
+    )
+    feats = ProgressFeatures(
+        repeated_action_count=2,
+        identical_argument_ratio=1.0,
+        identical_observation_ratio=1.0,
+        unique_observation_count=1,
+        steps_since_progress=2,
+        remaining_budget=4,
+        last_tool_name="fetch_account",
+        last_error="Bearer feat-error-secret-55",
+    )
+
+    # Even if a client is attached manually while opt-in is false, fallback runs with zero outbound calls
+    calls: list[dict[str, Any]] = []
+
+    class _FakeResponses:
+        def __init__(self, *, fail_msg: str | None = None) -> None:
+            self.fail_msg = fail_msg
+
+        def create(self, **kwargs: Any) -> Any:
+            calls.append(kwargs)
+            if self.fail_msg is not None:
+                raise RuntimeError(self.fail_msg)
+            return SimpleNamespace(
+                output_text='{"action": "RETRY_MODIFIED", "confidence": 0.9, "reason": "Retry safely", "evidence_steps": [1]}'
+            )
+
+    default_policy.client = SimpleNamespace(responses=_FakeResponses())
+    dec_disabled = default_policy.decide(traj.task, traj, feats, ["CONTINUE", "RETRY_MODIFIED", "STOP"])
+    assert dec_disabled.fallback_used is True
+    assert "hosted_policy_disabled" in dec_disabled.constraints_checked
+    assert len(calls) == 0
+
+    # 2. Explicit opt-in sends ONLY allowlisted & redacted payload (inspect exact outbound input JSON)
+    monkeypatch.setenv("LOOPGUARD_ALLOW_HOSTED_POLICY", "true")
+    enabled_policy = AdaptionLLMPolicy(allow_hosted_inference=True)
+    enabled_policy.client = SimpleNamespace(responses=_FakeResponses())
+    dec_ok = enabled_policy.decide(traj.task, traj, feats, ["CONTINUE", "RETRY_MODIFIED", "STOP"])
+    assert dec_ok.fallback_used is False
+    assert "hosted_payload_redacted" in dec_ok.constraints_checked
+    assert len(calls) == 1
+
+    outbound_raw = calls[0]["input"]
+    outbound = json.loads(outbound_raw)
+    assert set(outbound.keys()) == {"task", "recent_steps", "features", "available_actions"}
+    step_sent = outbound["recent_steps"][0]
+    assert set(step_sent.keys()) == {"step", "tool", "arguments", "observation_summary", "error", "progress_delta"}
+    assert step_sent["arguments"]["fencing_token"] == 4
+    assert step_sent["arguments"]["api_key"] == "[REDACTED]"
+    assert step_sent["arguments"]["nested"]["password"] == "[REDACTED]"
+    assert step_sent["arguments"]["nested"]["cookie"] == "[REDACTED]"
+    assert step_sent["arguments"]["nested"]["token"] == "[REDACTED]"
+
+    for leaked_secret in (
+        "my-task-bearer-secret-99",
+        "sk-tasksecret12345678",
+        "super-secret-arg-key",
+        "nested-db-password",
+        "super-op-secret-value",
+        "SHOULD_NEVER_BE_SENT",
+        "obs-secret-token-44",
+        "eyJhbGciOiJIUzI1NiJ9",
+        "urlpass",
+        "pt_live_0305e31910579d8655ec7cee2f20f3e81cd4faa3",
+        "feat-error-secret-55",
+    ):
+        assert leaked_secret not in outbound_raw, f"Unredacted secret leaked into outbound payload: {leaked_secret}"
+
+    # 3. Payload preparation failure falls back deterministically before calling provider
+    def _broken_prep(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        raise ValueError("broken prep with raw-secret-value")
+
+    monkeypatch.setattr("loopguard.policy.adaption_policy.prepare_hosted_policy_payload", _broken_prep)
+    dec_prep_fail = enabled_policy.decide(traj.task, traj, feats, ["CONTINUE", "RETRY_MODIFIED", "STOP"])
+    assert dec_prep_fail.fallback_used is True
+    assert "hosted_payload_preparation_error" in dec_prep_fail.constraints_checked
+    assert len(calls) == 1
+    assert "raw-secret-value" not in dec_prep_fail.reason
+
+    # 4. Provider failure falls back deterministically without leaking secret from raw exception string
+    monkeypatch.undo()
+    monkeypatch.setenv("LOOPGUARD_ALLOW_HOSTED_POLICY", "true")
+    assert isinstance(prepare_hosted_policy_payload(traj.task, traj, feats, ["CONTINUE"]), dict)
+    err_policy = AdaptionLLMPolicy(allow_hosted_inference=True)
+    err_policy.client = SimpleNamespace(responses=_FakeResponses(fail_msg="HTTP 401 token=leaked-provider-secret-99"))
+    dec_err = err_policy.decide(traj.task, traj, feats, ["CONTINUE", "RETRY_MODIFIED", "STOP"])
+    assert dec_err.fallback_used is True
+    assert "hosted_policy_error" in dec_err.constraints_checked
+    assert "RuntimeError" in dec_err.reason
+    assert "leaked-provider-secret-99" not in dec_err.reason
+
+
+def test_production_env_template_and_strict_startup_fail_closed(monkeypatch) -> None:
+    """LG-27: Production config is cleanly separated from dev defaults and fails closed when secrets or legacy guards are unset."""
+    import asyncio
+    import pytest
+    from fastapi import HTTPException
+    from app.main import _lifespan, app as api_app, configure_runtime_container, get_runtime_container
+    from examples.billing_http_service import _validate_billing_token_config
+
+    dev_env = Path(".env.example").read_text(encoding="utf-8")
+    prod_env = Path(".env.production.example").read_text(encoding="utf-8")
+    assert "DEVELOPMENT-ONLY" in dev_env
+    assert "LOOPGUARD_DISABLE_LEGACY_DEMO=0" in dev_env
+    assert "LOOPGUARD_STRICT_STARTUP=0" in dev_env
+
+    assert "LOOPGUARD_DISABLE_LEGACY_DEMO=1" in prod_env
+    assert "LOOPGUARD_STRICT_STARTUP=1" in prod_env
+    assert "LOOPGUARD_ALLOW_HOSTED_POLICY=false" in prod_env
+    assert "replace-with-at-least-32-random-bytes" in prod_env
+
+    # Loading .env.production.example placeholders directly must fail closed in both API and billing service
+    configure_runtime_container(None)
+    monkeypatch.setenv("LOOPGUARD_OPERATOR_TOKENS", '{"alice_admin":"replace-with-strong-operator-token"}')
+    monkeypatch.setenv("LOOPGUARD_APPROVAL_HMAC_SECRET", "replace-with-at-least-32-random-bytes")
+    monkeypatch.setenv("LOOPGUARD_BILLING_SERVICE_TOKEN", "replace-with-at-least-32-random-bytes")
+    with pytest.raises(HTTPException) as exc_info:
+        get_runtime_container()
+    assert exc_info.value.status_code == 503
+    with pytest.raises(RuntimeError):
+        _validate_billing_token_config()
+
+    # Strict startup rejects legacy demo enabled even if valid secrets are set
+    monkeypatch.setenv("LOOPGUARD_STRICT_STARTUP", "1")
+    monkeypatch.setenv("LOOPGUARD_DISABLE_LEGACY_DEMO", "0")
+    monkeypatch.setenv("LOOPGUARD_OPERATOR_TOKENS", '{"alice_admin":"strong-op-token-123456"}')
+    monkeypatch.setenv("LOOPGUARD_APPROVAL_HMAC_SECRET", "strong-hmac-secret-0123456789")
+
+    async def _run_lifespan() -> None:
+        async with _lifespan(api_app):
+            pass
+
+    with pytest.raises(RuntimeError, match="LOOPGUARD_DISABLE_LEGACY_DEMO=1"):
+        asyncio.run(_run_lifespan())
+    configure_runtime_container(None)
+
 
 
 

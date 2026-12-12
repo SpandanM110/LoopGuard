@@ -8,7 +8,7 @@ from loopguard.policy.model_policy import LearnedModelPolicy
 from loopguard.policy.interface import RecoveryPolicy
 from loopguard.policy.rule_policy import RuleBasedPolicy
 from loopguard.schemas import ProgressFeatures, RecoveryAction, RecoveryDecision, Trajectory
-from simulator.scenarios import SCENARIO_FAMILIES, generate_scenario
+from simulator.scenarios import generate_scenario
 from simulator.unseen_scenarios import run_unseen_generalization_suite
 
 

@@ -6,6 +6,7 @@ services:
       - .env
     environment:
       - LOOPGUARD_BILLING_DB=/app/billing_data/billing_http.db
+      - LOOPGUARD_STRICT_STARTUP=1
     volumes:
       - billing_data:/app/billing_data
     healthcheck:
@@ -28,6 +29,7 @@ services:
       - LOOPGUARD_BILLING_SERVICE_URL=http://billing:8001
       - LOOPGUARD_DISABLE_LEGACY_DEMO=1
       - LOOPGUARD_STRICT_STARTUP=1
+      - LOOPGUARD_ALLOW_HOSTED_POLICY=false
     volumes:
       - loopguard_data:/app/data
     depends_on:
@@ -44,15 +46,11 @@ services:
   dashboard:
     build: .
     ports:
-      - "8501:8501"
+      # Unauthenticated demo UI: loopback-only on single host (use authenticated TLS reverse proxy if exposed remotely).
+      - "127.0.0.1:8501:8501"
     command: streamlit run app/dashboard.py --server.port=8501 --server.address=0.0.0.0
-    env_file:
-      - .env
     environment:
-      - LOOPGUARD_RUNTIME_DB=/app/data/runtime_api.db
-      - LOOPGUARD_BILLING_SERVICE_URL=http://billing:8001
-    volumes:
-      - loopguard_data:/app/data
+      - LOOPGUARD_ALLOW_HOSTED_POLICY=false
     depends_on:
       api:
         condition: service_healthy

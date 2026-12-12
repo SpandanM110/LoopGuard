@@ -449,7 +449,7 @@ def test_crash_injection_at_auth_hmac_dispatch_renewal_and_reconcile(
     # C. Fault DURING reconciliation of IN_DOUBT -> retains IN_DOUBT fail-closed until retry succeeds
     rt_c = str(tmp_path / "fi_rec_rt.db")
     bill_c = tmp_path / "fi_rec_bill.db"
-    svc_c = IndependentBillingService(bill_c)
+    IndependentBillingService(bill_c)
     r_c = _mk_prod_runner(rt_c)
     fp_c = SafetyController._call_fingerprint("issue_customer_refund", {"target_id": "cust_fi_c", "amount_cents": 750})
     assert r_c.idempotency_store.reserve(fp_c) is True

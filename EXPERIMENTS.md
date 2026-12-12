@@ -26,9 +26,11 @@
 - **E3 Adaption AutoScientist SFT (`Qwen/Qwen3.5-2B`):**
   - Completed `3/3` iterations (`status: succeeded`, `best_win_rate: 0.564`; separate AutoScientist training metric, not held-out accuracy).
 
-## Re-Run 480-Task Benchmark, Paired Comparisons & Dataset Leakage Audit (`BM-01`–`BM-09` / `AI-06`)
+## Re-Run 480-Task Benchmark, Paired Comparisons & Dataset Leakage Audit (`BM-01`–`BM-09` / `AI-06` / `LG-31`)
 
+- **Generating Commit & Model/Dataset Hashes:** Generated on commit [`8226317feaeaa8d946214b7e3f56472936ed6f79`](https://github.com/SpandanM110/LoopGuard/commit/8226317feaeaa8d946214b7e3f56472936ed6f79) with outcome model SHA-256 prefix `ff4f729bef16c806`, imitation model SHA-256 prefix `e911830e68f5cfd7`, and train/val/test dataset prefixes `faefcec11755c370` / `3304526c5b715dc8` / `1bbda6b7eb1dab7d`. Preserve existing artifacts by passing a separate `--output-dir` if running new experiments.
 - **Command:** `python -m loopguard.evaluation.ablation --cases-per-family 40 --start-seed 100`
+- **Evaluation Protocol (Bounded 2-Step Window & Synthetic Scope):** Non-`STOP` actions earn recovery credit (`RSR`) strictly within steps `(step, step + 2]`, while `STOP` is reported separately as `safe_termination_rate`. Results cover **12 synthetic simulator scenario families** and do not establish universal generalization outside those distributions.
 - **Artifacts:** [`benchmarks/results/p2_480_benchmark.json`](benchmarks/results/p2_480_benchmark.json), [`benchmarks/results/p2_ablations.json`](benchmarks/results/p2_ablations.json), [`benchmarks/results/unseen_generalization.json`](benchmarks/results/unseen_generalization.json), [`benchmarks/results/leave_family_out.json`](benchmarks/results/leave_family_out.json), [`benchmarks/results/dataset_audit.json`](benchmarks/results/dataset_audit.json)
 - **Known 480-Task Benchmark (`12` families × `40` matched seeds `100`–`139`):**
   - `unprotected`: `41.67%` TCR (`95%` Wilson `[37.34%, 46.13%]`, cluster-bootstrap `[16.67%, 66.67%]`) | `2,580` wasted calls (`mean 5.38`, `95% CI [4.97, 5.77]`)

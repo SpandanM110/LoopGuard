@@ -385,13 +385,21 @@ def test_independent_langgraph_agent_over_http_network_timeout_and_refusal(tmp_p
 
 
 def test_billing_http_service_auth_and_compose_hardening(tmp_path: Path) -> None:
-    """NEW-09 / P0-02: Billing HTTP endpoints fail closed without X-Service-Token and production Compose removes host port 8001."""
+    """NEW-09 / LG-25 / LG-27: Billing X-Service-Token fail-closed auth and Compose host/dashboard hardening."""
     compose_prod = Path("docker-compose.yml").read_text(encoding="utf-8")
     assert "8001:8001" not in compose_prod
+    assert "127.0.0.1:8501:8501" in compose_prod
+    assert 'ports:\n      - "8501:8501"' not in compose_prod
+    assert "LOOPGUARD_ALLOW_HOSTED_POLICY=false" in compose_prod
     compose_dev = Path("docker-compose.dev.yml").read_text(encoding="utf-8")
     assert "127.0.0.1:8001:8001" in compose_dev
+    compose_headless = Path("docker-compose.prod.yml").read_text(encoding="utf-8")
+    assert "profiles:" in compose_headless and "demo" in compose_headless
     env_example = Path(".env.example").read_text(encoding="utf-8")
     assert "LOOPGUARD_BILLING_SERVICE_TOKEN" in env_example
+    env_prod_example = Path(".env.production.example").read_text(encoding="utf-8")
+    assert "LOOPGUARD_STRICT_STARTUP=1" in env_prod_example
+    assert "LOOPGUARD_DISABLE_LEGACY_DEMO=1" in env_prod_example
 
     bill_db = tmp_path / "auth_bill.db"
     rt_db = tmp_path / "auth_rt.db"

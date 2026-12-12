@@ -1,0 +1,6 @@
+# Production override: excludes unauthenticated Streamlit dashboard unless '--profile demo' is explicitly enabled.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --wait
+services:
+  dashboard:
+    profiles:
+      - demo

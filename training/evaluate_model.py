@@ -33,7 +33,7 @@ def evaluate_held_out(
     load_dotenv()
     test_path = Path(data_dir) / "test.jsonl"
     X_test, y_test = load_jsonl_as_dataframe(test_path)
-    raw_records = [json.loads(l) for l in test_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    raw_records = [json.loads(line) for line in test_path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
     rule_policy = RuleBasedPolicy()
     rule_preds = [
@@ -88,10 +88,12 @@ def evaluate_held_out(
         },
     }
 
-    if include_adaption and os.environ.get("ADAPTION_API_KEY"):
+    if include_adaption and os.environ.get("ADAPTION_API_KEY") and (
+        os.environ.get("LOOPGUARD_ALLOW_HOSTED_POLICY", "false").strip().lower() in {"1", "true", "yes", "on"}
+    ):
         # Evaluate AdaptionLLMPolicy on 1 seed across all 12 scenario families (12 tasks)
         adaption_scenarios = [generate_scenario(fam, seed=60) for fam in SCENARIO_FAMILIES]
-        adaption_runner = LoopGuardLangGraphRunner(policy=AdaptionLLMPolicy())
+        adaption_runner = LoopGuardLangGraphRunner(policy=AdaptionLLMPolicy(allow_hosted_inference=True))
         adapt_res = [adaption_runner.run_scenario(s) for s in adaption_scenarios]
         unprot_12 = compute_benchmark_metrics("unprotected_12", [LoopGuardLangGraphRunner(policy=None).run_scenario(s) for s in adaption_scenarios])
         adapt_m = compute_benchmark_metrics("adaption_llm_12", adapt_res, baseline_wasted_calls=unprot_12.wasted_tool_calls)

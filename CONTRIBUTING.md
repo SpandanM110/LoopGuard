@@ -1,12 +1,18 @@
 # Contributing to LoopGuard
 
-## Local Development Setup
+## Local Development Setup (Python 3.12)
+
+LoopGuard is validated on **Python 3.12** using the pinned [`requirements-lock.txt`](requirements-lock.txt) lockfile and pinned [`requirements-ci.txt`](requirements-ci.txt) audit tooling.
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate  # Windows: .venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-pip install -e .
+pip install -r requirements-lock.txt
+pip install -r requirements-ci.txt
+pip install -e . --no-deps
+pip check
+ruff check .
+pip-audit -r requirements-lock.txt
 pytest -v
 ```
 
@@ -17,4 +23,4 @@ pytest -v
 3. **Integrating an Agent:** Implement `next_call(state) -> tuple[str, dict]` and `apply_recovery(action, suggested_args=None, suggested_tool=None)` and pass it to `LoopGuardLangGraphRunner.run(...)` with an explicit `approved_tools` allowlist.
 4. **Reproducing Benchmarks & Generalization Checks:**
    - `python -m training.evaluate_generalization` (12-family LOFO + confidence calibration)
-   - `python -m loopguard.evaluation.ablation` (ablation studies)
+   - `python -m loopguard.evaluation.ablation --cases-per-family 40 --start-seed 100` (480-task benchmark & ablation studies)

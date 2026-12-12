@@ -200,7 +200,7 @@ def run_lofo_and_calibration(
         ag_cal = _compute_calibration_metrics(y_te, ag_probs, list(pipe_ag.classes_))
         ag_eces.append(ag_cal["ece"])
 
-        confusion = dict(Counter(f"{gt}->{pr}" for gt, pr in zip(y_te, num_preds)))
+        confusion = dict(Counter(f"{gt}->{pr}" for gt, pr in zip(y_te, num_preds, strict=True)))
         per_family[held] = {
             "train_examples": len(tr),
             "test_examples": len(te),
@@ -300,7 +300,7 @@ def run_lofo_and_calibration(
                 4,
             )
             probs = self.pipe.predict_proba(pd.DataFrame([row]))[0]
-            ranked = sorted(zip(self.pipe.classes_, probs), key=lambda p: p[1], reverse=True)
+            ranked = sorted(zip(self.pipe.classes_, probs, strict=True), key=lambda p: p[1], reverse=True)
             for cls_name, prob in ranked:
                 if cls_name in available_actions:
                     return RecoveryDecision(

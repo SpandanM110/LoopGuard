@@ -114,7 +114,7 @@ class LearnedModelPolicy(RecoveryPolicy):
         classes: list[str] = list(self.pipeline.classes_)
 
         # Rank predictions by probability and pick the highest-scoring allowed action
-        ranked = sorted(zip(classes, probs), key=lambda pair: pair[1], reverse=True)
+        ranked = sorted(zip(classes, probs, strict=True), key=lambda pair: pair[1], reverse=True)
         chosen_action: RecoveryAction = "STOP"
         chosen_conf = 0.0
         for cls_name, prob in ranked:

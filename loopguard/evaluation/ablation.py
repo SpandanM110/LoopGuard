@@ -144,7 +144,7 @@ def _paired_tcr_diff(results_a: list[Any], results_b: list[Any]) -> dict[str, An
     only_a = 0
     only_b = 0
     both_fail = 0
-    for ra, rb in zip(results_a, results_b):
+    for ra, rb in zip(results_a, results_b, strict=True):
         ca = ra.trajectory.completed
         cb = rb.trajectory.completed
         if ca and cb:
@@ -344,8 +344,8 @@ def run_ablation_studies(
     X_train, y_train = load_jsonl_as_dataframe(base / "train.jsonl")
     X_test, y_test = load_jsonl_as_dataframe(base / "test.jsonl")
 
-    raw_train = [json.loads(l) for l in (base / "train.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
-    raw_test = [json.loads(l) for l in (base / "test.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    raw_train = [json.loads(line) for line in (base / "train.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    raw_test = [json.loads(line) for line in (base / "test.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
 
     legit_mask = np.array(
         [
@@ -355,7 +355,7 @@ def run_ablation_studies(
     )
 
     def _fir_on_legit(preds: list[str]) -> float:
-        legit_preds = [p for p, m in zip(preds, legit_mask) if m]
+        legit_preds = [p for p, m in zip(preds, legit_mask, strict=True) if m]
         if not legit_preds:
             return 0.0
         return round(sum(1 for p in legit_preds if p != "CONTINUE") / len(legit_preds) * 100.0, 2)
@@ -423,8 +423,8 @@ def run_leave_two_families_out(
 ) -> dict[str, Any]:
     """Train on 10 scenario families and evaluate on 2 genuinely held-out families."""
     base = Path(data_dir)
-    raw_train = [json.loads(l) for l in (base / "train.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
-    raw_test = [json.loads(l) for l in (base / "test.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    raw_train = [json.loads(line) for line in (base / "train.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    raw_test = [json.loads(line) for line in (base / "test.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
 
     X_train_all, y_train_all = load_jsonl_as_dataframe(base / "train.jsonl")
     X_test_all, y_test_all = load_jsonl_as_dataframe(base / "test.jsonl")
