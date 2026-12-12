@@ -1,0 +1,6 @@
+# Local development override: binds internal billing service to loopback only.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
+services:
+  billing:
+    ports:
+      - "127.0.0.1:8001:8001"

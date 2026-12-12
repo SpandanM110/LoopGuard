@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import hmac
 import os
 import time
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -14,6 +15,26 @@ from examples.independent_agent import IndependentBillingService
 
 app = FastAPI(title="Independent Billing HTTP Service", version="1.0.0")
 _service: IndependentBillingService | None = None
+_PLACEHOLDER_PREFIXES = ("replace-with-", "your_", "changeme")
+
+
+def _is_placeholder_secret(val: str) -> bool:
+    low = val.strip().lower()
+    return (not low) or any(low.startswith(p) for p in _PLACEHOLDER_PREFIXES)
+
+
+def require_service_auth(x_service_token: str | None = Header(default=None)) -> None:
+    """Enforce internal service-to-service authentication via X-Service-Token."""
+    expected = os.getenv("LOOPGUARD_BILLING_SERVICE_TOKEN", "").strip()
+    if _is_placeholder_secret(expected) or len(expected.encode("utf-8")) < 16:
+        raise HTTPException(
+            status_code=503,
+            detail="Billing service requires non-placeholder LOOPGUARD_BILLING_SERVICE_TOKEN (>= 16 bytes)",
+        )
+    if not x_service_token:
+        raise HTTPException(status_code=401, detail="Missing X-Service-Token header")
+    if not hmac.compare_digest(x_service_token.encode("utf-8"), expected.encode("utf-8")):
+        raise HTTPException(status_code=403, detail="Invalid service token")
 
 
 def get_service() -> IndependentBillingService:
@@ -35,7 +56,7 @@ class ToolExecuteRequest(BaseModel):
 
 @app.get("/health")
 def health() -> JSONResponse:
-    """Verify the remote billing service's own SQLite database is accessible."""
+    """Internal readiness probe: checks independent SQLite DB without leaking secrets."""
     try:
         svc = get_service()
         with svc._connect() as conn:
@@ -45,7 +66,7 @@ def health() -> JSONResponse:
         return JSONResponse(status_code=503, content={"status": "not_ready", "service": "billing_http"})
 
 
-@app.get("/refunds/{resource_id}")
+@app.get("/refunds/{resource_id}", dependencies=[Depends(require_service_auth)])
 def get_refunds_for_resource(resource_id: str) -> dict[str, Any]:
     """Read committed refunds for resource_id from this service's independent SQLite DB."""
     svc = get_service()
@@ -57,7 +78,7 @@ def get_refunds_for_resource(resource_id: str) -> dict[str, Any]:
     return {"resource_id": resource_id, "refunds": [list(r) for r in rows]}
 
 
-@app.post("/tools/execute")
+@app.post("/tools/execute", dependencies=[Depends(require_service_auth)])
 def execute_tool(req: ToolExecuteRequest) -> dict[str, Any]:
     svc = get_service()
     svc.persistent_primary_down = req.simulate_primary_down

@@ -66,13 +66,19 @@ def test_real_subprocess_api_restart_and_separate_http_billing_service(tmp_path:
     p_bill = _free_port()
     p_api = _free_port()
 
+    svc_tok = "subproc-billing-svc-tok-012345"
     base_env = dict(os.environ)
     base_env["PYTHONPATH"] = os.getcwd()
-    bill_env = {**base_env, "LOOPGUARD_BILLING_DB": str(bill_db)}
+    bill_env = {
+        **base_env,
+        "LOOPGUARD_BILLING_DB": str(bill_db),
+        "LOOPGUARD_BILLING_SERVICE_TOKEN": svc_tok,
+    }
     api_env = {
         **base_env,
         "LOOPGUARD_RUNTIME_DB": str(rt_db),
         "LOOPGUARD_BILLING_SERVICE_URL": f"http://127.0.0.1:{p_bill}",
+        "LOOPGUARD_BILLING_SERVICE_TOKEN": svc_tok,
         "LOOPGUARD_OPERATOR_TOKENS": '{"alice_admin":"subproc-tok-999"}',
         "LOOPGUARD_APPROVAL_HMAC_SECRET": "subproc-hmac-secret-0123456789",
         "LOOPGUARD_DISABLE_LEGACY_DEMO": "1",
@@ -222,7 +228,13 @@ def test_independent_langgraph_agent_over_http_network_timeout_and_refusal(tmp_p
     p_bill = _free_port()
     dead_port = _free_port()
 
-    env = {**os.environ, "PYTHONPATH": os.getcwd(), "LOOPGUARD_BILLING_DB": str(bill_db)}
+    svc_tok = "lg-ext-billing-svc-tok-012345"
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.getcwd(),
+        "LOOPGUARD_BILLING_DB": str(bill_db),
+        "LOOPGUARD_BILLING_SERVICE_TOKEN": svc_tok,
+    }
     proc_bill = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "examples.billing_http_service:app", "--host", "127.0.0.1", "--port", str(p_bill)],
         env=env,
@@ -252,7 +264,7 @@ def test_independent_langgraph_agent_over_http_network_timeout_and_refusal(tmp_p
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/tools/execute",
                     data=data,
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", "X-Service-Token": svc_tok},
                     method="POST",
                 )
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -370,3 +382,276 @@ def test_independent_langgraph_agent_over_http_network_timeout_and_refusal(tmp_p
                 proc_bill.wait(timeout=5.0)
             except subprocess.TimeoutExpired:
                 proc_bill.kill()
+
+
+def test_billing_http_service_auth_and_compose_hardening(tmp_path: Path) -> None:
+    """NEW-09 / P0-02: Billing HTTP endpoints fail closed without X-Service-Token and production Compose removes host port 8001."""
+    compose_prod = Path("docker-compose.yml").read_text(encoding="utf-8")
+    assert "8001:8001" not in compose_prod
+    compose_dev = Path("docker-compose.dev.yml").read_text(encoding="utf-8")
+    assert "127.0.0.1:8001:8001" in compose_dev
+    env_example = Path(".env.example").read_text(encoding="utf-8")
+    assert "LOOPGUARD_BILLING_SERVICE_TOKEN" in env_example
+
+    bill_db = tmp_path / "auth_bill.db"
+    rt_db = tmp_path / "auth_rt.db"
+    p_unconf = _free_port()
+    p_bill = _free_port()
+    p_api_notok = _free_port()
+
+    base_env = dict(os.environ)
+    base_env["PYTHONPATH"] = os.getcwd()
+    # 1. Billing service missing LOOPGUARD_BILLING_SERVICE_TOKEN fails closed (503) on protected routes
+    unconf_env = {k: v for k, v in base_env.items() if k != "LOOPGUARD_BILLING_SERVICE_TOKEN"}
+    unconf_env["LOOPGUARD_BILLING_DB"] = str(bill_db)
+    proc_unconf = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "examples.billing_http_service:app", "--host", "127.0.0.1", "--port", str(p_unconf)],
+        env=unconf_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    proc_bill: subprocess.Popen[bytes] | None = None
+    proc_api_notok: subprocess.Popen[bytes] | None = None
+    try:
+        _wait_http_ok(f"http://127.0.0.1:{p_unconf}/health")
+        c1, _ = _http_json(
+            "POST",
+            f"http://127.0.0.1:{p_unconf}/tools/execute",
+            payload={"tool_name": "issue_customer_refund", "args": {"target_id": "cust_bypass", "amount_cents": 9900}},
+        )
+        assert c1 == 503
+        c2, _ = _http_json("GET", f"http://127.0.0.1:{p_unconf}/refunds/cust_bypass")
+        assert c2 == 503
+    finally:
+        if proc_unconf.poll() is None:
+            proc_unconf.terminate()
+            proc_unconf.wait(timeout=5.0)
+
+    # 2. Configured billing service rejects missing (401) and wrong (403) X-Service-Token and commits nothing
+    svc_tok = "billing-internal-secret-987654321"
+    bill_env = {
+        **base_env,
+        "LOOPGUARD_BILLING_DB": str(bill_db),
+        "LOOPGUARD_BILLING_SERVICE_TOKEN": svc_tok,
+    }
+    try:
+        proc_bill = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "examples.billing_http_service:app", "--host", "127.0.0.1", "--port", str(p_bill)],
+            env=bill_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        h_body = _wait_http_ok(f"http://127.0.0.1:{p_bill}/health")
+        assert svc_tok not in json.dumps(h_body)
+
+        no_hdr_code, _ = _http_json(
+            "POST",
+            f"http://127.0.0.1:{p_bill}/tools/execute",
+            payload={
+                "tool_name": "issue_customer_refund",
+                "args": {"target_id": "cust_bypass", "amount_cents": 9900},
+                "fencing_token": 1,
+            },
+        )
+        assert no_hdr_code == 401
+
+        bad_hdr_code, _ = _http_json(
+            "POST",
+            f"http://127.0.0.1:{p_bill}/tools/execute",
+            payload={
+                "tool_name": "issue_customer_refund",
+                "args": {"target_id": "cust_bypass", "amount_cents": 9900},
+                "fencing_token": 1,
+            },
+            headers={"X-Service-Token": "wrong-service-token-value"},
+        )
+        assert bad_hdr_code == 403
+
+        ref_no_hdr, _ = _http_json("GET", f"http://127.0.0.1:{p_bill}/refunds/cust_bypass")
+        assert ref_no_hdr == 401
+        ref_bad_hdr, _ = _http_json(
+            "GET",
+            f"http://127.0.0.1:{p_bill}/refunds/cust_bypass",
+            headers={"X-Service-Token": "wrong-service-token-value"},
+        )
+        assert ref_bad_hdr == 403
+
+        with sqlite3.connect(bill_db) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM refunds").fetchone()[0] == 0
+
+        # Valid X-Service-Token succeeds
+        ok_code, ok_body = _http_json(
+            "POST",
+            f"http://127.0.0.1:{p_bill}/tools/execute",
+            payload={
+                "tool_name": "issue_customer_refund",
+                "args": {"target_id": "cust_bypass", "amount_cents": 1500},
+                "idempotency_key": "svc-auth-ok-1",
+                "fencing_token": 1,
+            },
+            headers={"X-Service-Token": svc_tok},
+        )
+        assert ok_code == 200
+        assert ok_body["task_completed"] is True
+        ref_ok_code, ref_ok_body = _http_json(
+            "GET",
+            f"http://127.0.0.1:{p_bill}/refunds/cust_bypass",
+            headers={"X-Service-Token": svc_tok},
+        )
+        assert ref_ok_code == 200
+        assert ref_ok_body["refunds"] == [["cust_bypass", 1500, 1]]
+
+        # 3. API server configured with LOOPGUARD_BILLING_SERVICE_URL without valid LOOPGUARD_BILLING_SERVICE_TOKEN fails readiness (503)
+        api_notok_env = {k: v for k, v in base_env.items() if k != "LOOPGUARD_BILLING_SERVICE_TOKEN"}
+        api_notok_env.update(
+            {
+                "LOOPGUARD_RUNTIME_DB": str(rt_db),
+                "LOOPGUARD_BILLING_SERVICE_URL": f"http://127.0.0.1:{p_bill}",
+                "LOOPGUARD_OPERATOR_TOKENS": '{"alice_admin":"subproc-tok-999"}',
+                "LOOPGUARD_APPROVAL_HMAC_SECRET": "subproc-hmac-secret-0123456789",
+                "LOOPGUARD_DISABLE_LEGACY_DEMO": "1",
+            }
+        )
+        proc_api_notok = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(p_api_notok)],
+            env=api_notok_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        _wait_http_ok(f"http://127.0.0.1:{p_api_notok}/api/v1/health/live", timeout=25.0)
+        rdy_code, rdy_body = _http_json("GET", f"http://127.0.0.1:{p_api_notok}/api/v1/health/ready")
+        assert rdy_code == 503
+        assert rdy_body["ready"] is False
+    finally:
+        for p in (proc_api_notok, proc_bill):
+            if p is not None and p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+
+
+def test_graceful_sigterm_shutdown_and_client_disconnect_preservation(tmp_path: Path) -> None:
+    """P1-02/P1-03: Client disconnect preserves completed task state for replay and SIGTERM flushes WAL cleanly before restart."""
+    bill_db = tmp_path / "sig_bill.db"
+    rt_db = tmp_path / "sig_rt.db"
+    p_bill = _free_port()
+    p_api1 = _free_port()
+    p_api2 = _free_port()
+    svc_tok = "sigterm-billing-svc-tok-012345"
+
+    base_env = dict(os.environ)
+    base_env["PYTHONPATH"] = os.getcwd()
+    bill_env = {**base_env, "LOOPGUARD_BILLING_DB": str(bill_db), "LOOPGUARD_BILLING_SERVICE_TOKEN": svc_tok}
+    api_env = {
+        **base_env,
+        "LOOPGUARD_RUNTIME_DB": str(rt_db),
+        "LOOPGUARD_BILLING_SERVICE_URL": f"http://127.0.0.1:{p_bill}",
+        "LOOPGUARD_BILLING_SERVICE_TOKEN": svc_tok,
+        "LOOPGUARD_OPERATOR_TOKENS": '{"alice_admin":"sigterm-op-tok"}',
+        "LOOPGUARD_APPROVAL_HMAC_SECRET": "sigterm-hmac-secret-0123456",
+        "LOOPGUARD_DISABLE_LEGACY_DEMO": "1",
+        "LOOPGUARD_STRICT_STARTUP": "1",
+    }
+    headers = {"X-Operator-Id": "alice_admin", "X-Operator-Token": "sigterm-op-tok"}
+    proc_bill = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "examples.billing_http_service:app", "--host", "127.0.0.1", "--port", str(p_bill)],
+        env=bill_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    proc_api1: subprocess.Popen[bytes] | None = None
+    proc_api2: subprocess.Popen[bytes] | None = None
+    try:
+        _wait_http_ok(f"http://127.0.0.1:{p_bill}/health")
+        proc_api1 = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(p_api1)],
+            env=api_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        _wait_http_ok(f"http://127.0.0.1:{p_api1}/api/v1/health/ready", timeout=25.0)
+
+        # Simulate premature client HTTP socket close immediately after sending execute request
+        body_bytes = json.dumps(
+            {
+                "task_id": "disconnect_refund_1",
+                "task": "Refund cust_disc",
+                "mode": "destructive_refund",
+                "account_id": "cust_disc",
+                "amount_cents": 3700,
+                "max_budget": 4,
+            }
+        ).encode("utf-8")
+        with socket.create_connection(("127.0.0.1", p_api1), timeout=5.0) as sock:
+            http_req = (
+                f"POST /api/v1/tasks/execute HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{p_api1}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"X-Operator-Id: alice_admin\r\n"
+                f"X-Operator-Token: sigterm-op-tok\r\n"
+                f"Content-Length: {len(body_bytes)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("utf-8") + body_bytes
+            sock.sendall(http_req)
+        # Wait briefly for server handler to finish saving session + registry despite client closing socket early
+        deadline = time.time() + 10.0
+        replay_body: dict[str, Any] = {}
+        while time.time() < deadline:
+            st_code, st_body = _http_json("GET", f"http://127.0.0.1:{p_api1}/api/v1/tasks/disconnect_refund_1/status", headers=headers)
+            if st_code == 200 and st_body.get("pending_session"):
+                break
+            time.sleep(0.15)
+        rep_code, replay_body = _http_json(
+            "POST",
+            f"http://127.0.0.1:{p_api1}/api/v1/tasks/execute",
+            payload={
+                "task_id": "disconnect_refund_1",
+                "task": "Refund cust_disc",
+                "mode": "destructive_refund",
+                "account_id": "cust_disc",
+                "amount_cents": 3700,
+                "max_budget": 4,
+            },
+            headers=headers,
+        )
+        assert rep_code == 200
+        assert replay_body.get("idempotent_replay") is True
+        assert replay_body["approval_status"] == "PENDING_APPROVAL"
+
+        # Graceful shutdown via terminate() triggers lifespan WAL flush before exit
+        proc_api1.terminate()
+        rc = proc_api1.wait(timeout=15.0)
+        proc_api1 = None
+        assert rc is not None
+
+        # Restart fresh API server and resume cleanly with 1 billing commit
+        proc_api2 = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(p_api2)],
+            env=api_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        _wait_http_ok(f"http://127.0.0.1:{p_api2}/api/v1/health/ready", timeout=25.0)
+        res_code, res_body = _http_json(
+            "POST",
+            f"http://127.0.0.1:{p_api2}/api/v1/approvals/disconnect_refund_1/resume",
+            payload={"approved": True, "mode": "destructive_refund", "account_id": "cust_disc", "amount_cents": 3700},
+            headers=headers,
+        )
+        assert res_code == 200
+        assert res_body["completed"] is True
+        assert res_body["approval_status"] == "APPROVED"
+        with sqlite3.connect(bill_db) as conn:
+            assert conn.execute("SELECT resource_id, amount_cents, fencing_generation FROM refunds").fetchall() == [
+                ("cust_disc", 3700, 1)
+            ]
+    finally:
+        for p in (proc_api2, proc_api1, proc_bill):
+            if p is not None and p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    p.kill()

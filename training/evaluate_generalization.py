@@ -160,6 +160,7 @@ def run_lofo_and_calibration(
     num_eces: list[float] = []
     ag_eces: list[float] = []
 
+    split_cache: dict[str, tuple[pd.DataFrame, list[str], pd.DataFrame, list[str], np.ndarray]] = {}
     for held in families:
         tr = [r for r in train_val if r["scenario_family"] != held]
         te = [r for r in test_recs if r["scenario_family"] == held]
@@ -189,6 +190,7 @@ def run_lofo_and_calibration(
         fam_counts = Counter(r["scenario_family"] for r in tr)
         sw = np.array([1.0 / fam_counts[r["scenario_family"]] for r in tr], dtype=float)
         sw *= len(sw) / sw.sum()
+        split_cache[held] = (X_tr, y_tr, X_te, y_te, sw)
         pipe_ag = _make_pipeline(numeric_only=True, cols=DOMAIN_AGNOSTIC_COLS)
         pipe_ag.fit(X_tr, y_tr, classifier__sample_weight=sw)
         ag_probs = pipe_ag.predict_proba(X_te)
@@ -223,15 +225,47 @@ def run_lofo_and_calibration(
     id_probs = deployed.pipeline.predict_proba(X_all_te)
     id_calibration = _compute_calibration_metrics(y_all_te, id_probs, list(deployed.pipeline.classes_))
 
-    # Multi-seed stability check on known split + LOFO summary across seeds (42, 101)
+    # Multi-seed stability check on ID test split + 3-seed LOFO stability check (reusing seed=42 from primary loop)
+    eval_seeds = [42, 101, 202]
     multi_seed_val: dict[str, list[float]] = {"full": [], "numeric_only": [], "domain_agnostic_balanced": []}
-    for seed in (42, 101):
+    for seed in eval_seeds:
         p_full = _make_pipeline(numeric_only=False, seed=seed).fit(X_all_tr, y_all_tr)
         p_num = _make_pipeline(numeric_only=True, seed=seed).fit(X_all_tr, y_all_tr)
         p_ag = _make_pipeline(numeric_only=True, cols=DOMAIN_AGNOSTIC_COLS, seed=seed).fit(X_all_tr, y_all_tr)
         multi_seed_val["full"].append(round(float(accuracy_score(y_all_te, p_full.predict(X_all_te))), 4))
         multi_seed_val["numeric_only"].append(round(float(accuracy_score(y_all_te, p_num.predict(X_all_te))), 4))
         multi_seed_val["domain_agnostic_balanced"].append(round(float(accuracy_score(y_all_te, p_ag.predict(X_all_te))), 4))
+
+    multi_seed_lofo: dict[str, dict[str, list[float]]] = {
+        "full": {"acc": [round(float(np.mean(accs)), 4)], "ece": [round(float(np.mean(full_eces)), 4)]},
+        "numeric_only": {"acc": [round(float(np.mean(numeric_only_accs)), 4)], "ece": [round(float(np.mean(num_eces)), 4)]},
+        "domain_agnostic_balanced": {"acc": [round(float(np.mean(domain_agnostic_accs)), 4)], "ece": [round(float(np.mean(ag_eces)), 4)]},
+    }
+    for seed in eval_seeds[1:]:
+        s_accs_full, s_accs_num, s_accs_ag = [], [], []
+        s_eces_full, s_eces_num, s_eces_ag = [], [], []
+        for X_tr_s, y_tr_s, X_te_s, y_te_s, sw_s in split_cache.values():
+            pf = _make_pipeline(numeric_only=False, seed=seed).fit(X_tr_s, y_tr_s)
+            pn = _make_pipeline(numeric_only=True, seed=seed).fit(X_tr_s, y_tr_s)
+            pa = _make_pipeline(numeric_only=True, cols=DOMAIN_AGNOSTIC_COLS, seed=seed).fit(
+                X_tr_s, y_tr_s, classifier__sample_weight=sw_s
+            )
+            for pipe_obj, acc_list, ece_list in (
+                (pf, s_accs_full, s_eces_full),
+                (pn, s_accs_num, s_eces_num),
+                (pa, s_accs_ag, s_eces_ag),
+            ):
+                pr = pipe_obj.predict_proba(X_te_s)
+                pd_ = pipe_obj.predict(X_te_s)
+                acc_list.append(float(accuracy_score(y_te_s, pd_)))
+                ece_list.append(_compute_calibration_metrics(y_te_s, pr, list(pipe_obj.classes_))["ece"])
+        for key_name, acc_l, ece_l in (
+            ("full", s_accs_full, s_eces_full),
+            ("numeric_only", s_accs_num, s_eces_num),
+            ("domain_agnostic_balanced", s_accs_ag, s_eces_ag),
+        ):
+            multi_seed_lofo[key_name]["acc"].append(round(float(np.mean(acc_l)), 4))
+            multi_seed_lofo[key_name]["ece"].append(round(float(np.mean(ece_l)), 4))
 
     # Runtime comparison: numeric-only & domain-agnostic vs RuleBasedPolicy vs deployed full model
     num_pipe_full = _make_pipeline(numeric_only=True)
@@ -398,12 +432,29 @@ def run_lofo_and_calibration(
         },
         "multi_seed_test_accuracy": {
             name: {
-                "seeds": [42, 101],
+                "seeds": eval_seeds,
                 "scores": vals,
                 "mean": round(float(np.mean(vals)), 4),
                 "std": round(float(np.std(vals)), 4),
             }
             for name, vals in multi_seed_val.items()
+        },
+        "multi_seed_lofo_summary": {
+            name: {
+                "seeds": eval_seeds,
+                "macro_acc_scores": d["acc"],
+                "macro_acc_mean": round(float(np.mean(d["acc"])), 4),
+                "macro_acc_std": round(float(np.std(d["acc"])), 4),
+                "mean_ece_scores": d["ece"],
+                "mean_ece": round(float(np.mean(d["ece"])), 4),
+                "mean_ece_std": round(float(np.std(d["ece"])), 4),
+            }
+            for name, d in multi_seed_lofo.items()
+        },
+        "ood_deployment_policy": {
+            "learned_policy_default_for_ood": False,
+            "recommended_ood_baseline": "rule_based",
+            "rationale": "OOD LOFO accuracy remains below RuleBasedPolicy with high OOD ECE; keep learned policy opt-in and guarded by PolicyValidator + SafetyController.",
         },
         "per_family": per_family,
         "runtime_comparison_known_60": known_runtime,

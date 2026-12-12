@@ -64,12 +64,18 @@ def run_demo() -> None:
         p_bill = _free_port()
         p_api1 = _free_port()
 
+        demo_svc_token = "demo-billing-service-token-0123456"
         base_env = {**os.environ, "PYTHONPATH": os.getcwd()}
-        bill_env = {**base_env, "LOOPGUARD_BILLING_DB": str(bill_db)}
+        bill_env = {
+            **base_env,
+            "LOOPGUARD_BILLING_DB": str(bill_db),
+            "LOOPGUARD_BILLING_SERVICE_TOKEN": demo_svc_token,
+        }
         api_env = {
             **base_env,
             "LOOPGUARD_RUNTIME_DB": str(rt_db),
             "LOOPGUARD_BILLING_SERVICE_URL": f"http://127.0.0.1:{p_bill}",
+            "LOOPGUARD_BILLING_SERVICE_TOKEN": demo_svc_token,
             "LOOPGUARD_OPERATOR_TOKENS": '{"alice_admin":"demo-op-token"}',
             "LOOPGUARD_APPROVAL_HMAC_SECRET": "demo-approval-hmac-secret-0123456",
             "LOOPGUARD_DISABLE_LEGACY_DEMO": "1",
@@ -134,7 +140,12 @@ def run_demo() -> None:
                 {"approved": True, "mode": "destructive_refund", "account_id": "cust_demo", "amount_cents": 4500},
                 headers,
             )
-            with urllib.request.urlopen(f"http://127.0.0.1:{p_bill}/refunds/cust_demo", timeout=5.0) as r_ref:
+            refunds_req = urllib.request.Request(
+                f"http://127.0.0.1:{p_bill}/refunds/cust_demo",
+                headers={"X-Service-Token": demo_svc_token},
+                method="GET",
+            )
+            with urllib.request.urlopen(refunds_req, timeout=5.0) as r_ref:
                 rows = json.loads(r_ref.read().decode("utf-8"))["refunds"]
             print(f"[Stage 6] Restarted server approved -> completed={resumed['completed']}, downstream_refunds={rows}")
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import sqlite3
@@ -29,10 +31,23 @@ from simulator.scenarios import SCENARIO_FAMILIES, generate_scenario
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
-    """Fail startup cleanly when LOOPGUARD_STRICT_STARTUP=1 and mandatory config/DB fail."""
+    """Fail startup cleanly when LOOPGUARD_STRICT_STARTUP=1 and flush SQLite WAL on shutdown."""
     if os.getenv("LOOPGUARD_STRICT_STARTUP", "0") == "1":
         get_runtime_container()
-    yield
+    try:
+        yield
+    finally:
+        if _runtime_container is not None:
+            try:
+                _runtime_container.saver.flush_wal()
+            except Exception:
+                pass
+            if _runtime_container.billing_db_path is not None:
+                try:
+                    with sqlite3.connect(_runtime_container.billing_db_path, timeout=5.0) as bconn:
+                        bconn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except Exception:
+                    pass
 
 
 app = FastAPI(
@@ -195,9 +210,21 @@ class RuntimeServiceContainer:
         approval_ttl_seconds: float = 300.0,
         policy_mode: Literal["rule_based", "adaptive_learned"] = "rule_based",
         billing_service_url: str | None = None,
+        billing_service_token: str | None = None,
     ) -> None:
         self.runtime_db_path = str(runtime_db_path)
         self.billing_service_url = (billing_service_url or os.getenv("LOOPGUARD_BILLING_SERVICE_URL", "").strip()) or None
+        self.billing_service_token = (
+            billing_service_token or os.getenv("LOOPGUARD_BILLING_SERVICE_TOKEN", "").strip()
+        ) or None
+        if self.billing_service_url and (
+            not self.billing_service_token
+            or _is_placeholder_secret(self.billing_service_token)
+            or len(self.billing_service_token.encode("utf-8")) < 16
+        ):
+            raise ValueError(
+                "LOOPGUARD_BILLING_SERVICE_TOKEN (>= 16 non-placeholder bytes) is required when billing_service_url is set"
+            )
         self.billing_db_path: str | None = (
             None if self.billing_service_url else str(billing_db_path or "data/billing_service.db")
         )
@@ -227,7 +254,9 @@ class RuntimeServiceContainer:
 
     def verify_operator(self, actor: str, token: str | None) -> bool:
         expected = self.operator_tokens.get(actor)
-        return bool(expected and token and expected == token)
+        if not expected or not token:
+            return False
+        return hmac.compare_digest(expected.encode("utf-8"), str(token).encode("utf-8"))
 
     def make_agent(self, *, mode: str, account_id: str, amount_cents: int) -> IndependentSupportAgent:
         return IndependentSupportAgent(mode=mode, account_id=account_id, amount_cents=amount_cents)
@@ -255,10 +284,13 @@ class RuntimeServiceContainer:
                     "simulate_primary_down": simulate_primary_down,
                 }
             ).encode("utf-8")
+            req_headers = {"Content-Type": "application/json"}
+            if self.billing_service_token:
+                req_headers["X-Service-Token"] = self.billing_service_token
             req = urllib.request.Request(
                 f"{base_url}/tools/execute",
                 data=body,
-                headers={"Content-Type": "application/json"},
+                headers=req_headers,
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=2.0) as resp:
@@ -313,11 +345,21 @@ def get_runtime_container() -> RuntimeServiceContainer:
 
     rt_db = os.getenv("LOOPGUARD_RUNTIME_DB", "data/runtime_api.db")
     billing_url = os.getenv("LOOPGUARD_BILLING_SERVICE_URL", "").strip() or None
+    billing_tok = os.getenv("LOOPGUARD_BILLING_SERVICE_TOKEN", "").strip() or None
+    if billing_url and (
+        _is_placeholder_secret(billing_tok or "")
+        or len((billing_tok or "").encode("utf-8")) < 16
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail="Remote billing service requires non-placeholder LOOPGUARD_BILLING_SERVICE_TOKEN (>= 16 bytes)",
+        )
     svc_db = None if billing_url else os.getenv("LOOPGUARD_BILLING_DB", "data/billing_service.db")
     _runtime_container = RuntimeServiceContainer(
         runtime_db_path=rt_db,
         billing_db_path=svc_db,
         billing_service_url=billing_url,
+        billing_service_token=billing_tok,
         operator_tokens={str(k): str(v) for k, v in tokens.items()},
         approval_hmac_secret=hmac_secret,
     )
@@ -477,6 +519,36 @@ def execute_independent_task(
     container: RuntimeServiceContainer = Depends(get_runtime_container),
 ) -> dict[str, Any]:
     """Execute an independent customer-billing agent protected by LoopGuard and an external service."""
+    req_hash = hashlib.sha256(
+        json.dumps(
+            {
+                "task_id": req.task_id,
+                "task": req.task,
+                "mode": req.mode,
+                "account_id": req.account_id,
+                "amount_cents": req.amount_cents,
+                "max_budget": req.max_budget,
+                "approval_ttl_seconds": req.approval_ttl_seconds,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    sub_status, cached = container.saver.begin_task_submission(req.task_id, req_hash)
+    if sub_status == "IN_PROGRESS":
+        raise HTTPException(status_code=409, detail=f"Task '{req.task_id}' execution is already in progress")
+    if sub_status == "CONFLICT_MISMATCH":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Task '{req.task_id}' already exists with different request parameters",
+        )
+    if sub_status == "CONFLICT_ACTIVE":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Task '{req.task_id}' already has an active durable session",
+        )
+    if sub_status != "ACQUIRED" and cached is not None:
+        return {**cached, "idempotent_replay": True}
+
     agent = container.make_agent(mode=req.mode, account_id=req.account_id, amount_cents=req.amount_cents)
     init_tool, init_args = agent.next_call({})
     available: list[Literal["CONTINUE", "RETRY_MODIFIED", "SWITCH_TOOL", "REPLAN", "ASK_HUMAN", "STOP"]] = [
@@ -500,9 +572,18 @@ def execute_independent_task(
             approval_ttl_seconds=req.approval_ttl_seconds,
         )
     except ValueError as exc:
+        container.saver.fail_task_submission(req.task_id)
         raise HTTPException(status_code=422, detail=f"{req.task_id}: {exc}") from exc
+    except RuntimeError as exc:
+        container.saver.fail_task_submission(req.task_id)
+        raise HTTPException(status_code=409, detail=f"{req.task_id}: {exc}") from exc
+    except Exception:
+        container.saver.fail_task_submission(req.task_id)
+        raise
     payload = _serialize_runtime_result(req.task_id, res, container)
     payload["submitted_by"] = operator
+    final_status = "PENDING_APPROVAL" if res.approval_status == "PENDING_APPROVAL" else "COMPLETED"
+    container.saver.complete_task_submission(req.task_id, final_status, payload)
     return payload
 
 
@@ -560,6 +641,9 @@ def resume_approval_endpoint(
 
     payload = _serialize_runtime_result(task_id, res, container)
     payload["reviewed_by"] = operator
+    container.saver.complete_task_submission(
+        task_id, f"RESUMED_{res.approval_status}", payload, only_if_exists=True
+    )
     return payload
 
 
@@ -637,5 +721,5 @@ def api_deactivate_kill_switch(
     container: RuntimeServiceContainer = Depends(get_runtime_container),
 ) -> dict[str, Any]:
     """Deactivate operator kill switch."""
-    container.runner.deactivate_kill_switch(scope=scope)
+    container.runner.deactivate_kill_switch(scope=scope, actor=operator)
     return {"scope": scope, "active": False, "deactivated_by": operator}

@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from loopguard.adapters.durable_checkpoint import SQLiteCheckpointSaver
+from loopguard.adapters.durable_checkpoint import SQLiteCheckpointSaver, redact_audit_payload
 from loopguard.adapters.langgraph_adapter import LoopGuardLangGraphRunner
 from loopguard.controller.recovery import SafetyController, SQLiteIdempotencyStore
 from loopguard.policy.rule_policy import RuleBasedPolicy
@@ -1437,3 +1437,162 @@ def test_kill_switch_blocks_retry_switch_and_replan_paths(tmp_path: Path) -> Non
     assert exec_calls == ["search_docs"]
     assert res.trajectory.termination_reason == "killed_by_operator"
     runner.deactivate_kill_switch(scope="task:ks_recovery_1")
+
+
+def test_sqlite_checkpoint_saver_put_contract_roundtrip_rollback_and_langgraph_restart(
+    tmp_path: Path,
+) -> None:
+    """NEW-08 / P0-01: Verify SQLiteCheckpointSaver.put() returns RunnableConfig, round-trips, rolls back on error, and powers multi-step LangGraph restart."""
+    from typing import Annotated
+    from langgraph.graph import END, START, StateGraph
+    from langgraph.types import Command, interrupt
+    from typing_extensions import TypedDict
+
+    db_file = str(tmp_path / "cp_contract.db")
+    saver = SQLiteCheckpointSaver(db_file)
+    base_cfg = {"configurable": {"thread_id": "t_contract", "checkpoint_ns": ""}}
+
+    cp1 = {"v": 1, "id": "cp_001", "ts": "2026-12-11T00:00:00Z", "channel_values": {"step": 1}, "channel_versions": {"step": 1}, "versions_seen": {}}
+    ret1 = saver.put(base_cfg, cp1, {"source": "loop", "step": 1}, {"step": 1})
+    assert ret1 == {
+        "configurable": {
+            "thread_id": "t_contract",
+            "checkpoint_ns": "",
+            "checkpoint_id": "cp_001",
+        }
+    }
+
+    got1 = saver.get_tuple(ret1)
+    assert got1 is not None
+    assert got1.checkpoint["channel_values"]["step"] == 1
+    assert got1.metadata["step"] == 1
+
+    # Overwrite/update same checkpoint_id and insert second checkpoint with parent linkage
+    cp1_updated = {**cp1, "channel_values": {"step": 99}}
+    saver.put(ret1, cp1_updated, {"source": "update", "step": 1}, {"step": 2})
+    got1_upd = saver.get_tuple(ret1)
+    assert got1_upd is not None
+    assert got1_upd.checkpoint["channel_values"]["step"] == 99
+
+    cp2 = {"v": 1, "id": "cp_002", "ts": "2026-12-11T00:00:01Z", "channel_values": {"step": 2}, "channel_versions": {"step": 2}, "versions_seen": {}}
+    ret2 = saver.put(ret1, cp2, {"source": "loop", "step": 2}, {"step": 2})
+    assert ret2["configurable"]["checkpoint_id"] == "cp_002"
+    got_latest = saver.get_tuple(base_cfg)
+    assert got_latest is not None
+    assert got_latest.parent_config is not None
+    assert got_latest.parent_config["configurable"]["checkpoint_id"] == "cp_001"
+
+    # Error propagation + rollback safety when serialization fails during put()
+    class _Unserializable:
+        pass
+
+    broken_cp = {"v": 1, "id": "cp_bad", "ts": "2026-12-11T00:00:02Z", "channel_values": {"obj": _Unserializable()}, "channel_versions": {}, "versions_seen": {}}
+    with pytest.raises(TypeError):
+        saver.put(ret2, broken_cp, {"source": "loop", "step": 3}, {})
+    assert saver.get_tuple({"configurable": {"thread_id": "t_contract", "checkpoint_ns": "", "checkpoint_id": "cp_bad"}}) is None
+
+    # End-to-end multi-checkpoint compiled LangGraph execution, interrupt, and restart resume
+    class _GraphState(TypedDict):
+        history: Annotated[list[str], lambda a, b: a + b]
+        approved: bool
+
+    def step_one(_state: _GraphState) -> dict[str, Any]:
+        return {"history": ["step1"]}
+
+    def wait_human(state: _GraphState) -> dict[str, Any]:
+        decision = interrupt({"ask": "proceed?"})
+        return {"history": ["human"], "approved": bool(decision)}
+
+    def step_two(state: _GraphState) -> dict[str, Any]:
+        return {"history": ["step2" if state.get("approved") else "halted"]}
+
+    builder = StateGraph(_GraphState)
+    builder.add_node("step_one", step_one)
+    builder.add_node("wait_human", wait_human)
+    builder.add_node("step_two", step_two)
+    builder.add_edge(START, "step_one")
+    builder.add_edge("step_one", "wait_human")
+    builder.add_edge("wait_human", "step_two")
+    builder.add_edge("step_two", END)
+
+    g1 = builder.compile(checkpointer=saver)
+    cfg = {"configurable": {"thread_id": "lg_direct_1"}}
+    paused = g1.invoke({"history": [], "approved": False}, config=cfg)
+    assert "__interrupt__" in paused
+    assert paused["history"] == ["step1"]
+
+    # Restart fresh checkpointer instance and resume the compiled LangGraph graph
+    g2 = builder.compile(checkpointer=SQLiteCheckpointSaver(db_file))
+    resumed = g2.invoke(Command(resume=True), config=cfg)
+    assert resumed["history"] == ["step1", "human", "step2"]
+    final_snap = g2.get_state(cfg)
+    assert final_snap.values["approved"] is True
+
+
+def test_audit_free_text_redaction_and_atomic_sqlite_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """LG-17 / P0-03: Free-text secret redaction and transactional atomicity between state mutations and lg_audit_log."""
+    raw = {
+        "event": "auth_failure",
+        "reason": (
+            "Failed call with Authorization: Bearer supersecret_abc123; "
+            "Bearer another_tok_456; pt_live_0305e31910579d8655ec7cee2f20f3e81cd4faa3; "
+            "sk-proj-9876543210; api_key=my_api_val_99; secret='s3cr3t phrase'; "
+            "https://alice:hunter2@billing.internal/refund; keeping fencing_token=4"
+        ),
+        "exception": RuntimeError("Header authorization: RawToken999 token=inline_tok_777"),
+        "nested": [{"password": "pw_val", "note": "secret=inline_nested_pw"}],
+    }
+    clean = redact_audit_payload(raw)
+    serialized = json_str = str(clean)
+    for leaked in (
+        "supersecret_abc123",
+        "another_tok_456",
+        "0305e31910579d8655ec7cee2f20f3e81cd4faa3",
+        "9876543210",
+        "my_api_val_99",
+        "s3cr3t phrase",
+        "hunter2",
+        "RawToken999",
+        "inline_tok_777",
+        "pw_val",
+        "inline_nested_pw",
+    ):
+        assert leaked not in json_str, f"Secret leaked in audit output: {leaked}"
+    assert "fencing_token=4" in clean["reason"]
+    assert clean["nested"][0]["password"] == "[REDACTED]"
+
+    # Atomic rollback check: injected failure inside audit insert rolls back BOTH state change AND audit log
+    db_file = str(tmp_path / "atomic_audit.db")
+    saver = SQLiteCheckpointSaver(db_file)
+    saver.save_session("t_atomic", {"task": "t", "approved_target": "acc_a"}, status="PENDING_APPROVAL")
+    assert len(saver.get_audit_log("t_atomic")) == 1
+
+    def boom_audit(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise sqlite3.OperationalError("Simulated disk full during audit insert")
+
+    monkeypatch.setattr(saver, "_insert_audit_tx", boom_audit)
+    # 1) claim_session_for_resume rolls back both RESUMING transition and audit insert
+    with pytest.raises(sqlite3.OperationalError):
+        saver.claim_session_for_resume("t_atomic", lease_seconds=20.0)
+    with sqlite3.connect(db_file) as conn:
+        status_row = conn.execute(
+            "SELECT status, lease_token FROM lg_approval_sessions WHERE task_id = 't_atomic'"
+        ).fetchone()
+    assert status_row == ("PENDING_APPROVAL", None)
+    assert len(saver.get_audit_log("t_atomic")) == 1
+
+    # 2) activate_kill_switch rolls back kill switch row if audit fails
+    with pytest.raises(sqlite3.OperationalError):
+        saver.activate_kill_switch("Reason with secret=bad_pw", actor="sec", scope="task:t_atomic")
+    assert saver.get_kill_switch("task:t_atomic") is None
+    assert len(saver.get_audit_log("t_atomic")) == 1
+    monkeypatch.undo()
+
+    # 3) On healthy path, activate_kill_switch persists both kill switch AND redacted free-text audit atomically
+    saver.activate_kill_switch("Freeze Authorization: Bearer topsecret_999", actor="sec", scope="task:t_atomic")
+    assert saver.get_kill_switch("task:t_atomic") is not None
+    ks_logs = saver.get_audit_log("t_atomic")
+    assert ks_logs[-1]["event"] == "operator_kill_switch_activated"
+    assert "topsecret_999" not in ks_logs[-1]["reason"]

@@ -13,6 +13,7 @@ LoopGuard sits between an untrusted or fallible **Agent / LLM Policy** and **Too
 | Emergency stop | Operator kill switch (`lg_kill_switch`) | Agent/policy attempts to continue or override |
 
 | Protected HTTP API | Authenticated `/api/v1/*` (`X-Operator-Id`/`X-Operator-Token`, readiness `503` when misconfigured), `LOOPGUARD_DISABLE_LEGACY_DEMO=1` | Public/legacy `/run`, `/scenarios`, `/benchmark` demo routes |
+| Billing HTTP service | Internal Docker service (`billing:8001`, no host port in `docker-compose.yml`), `X-Service-Token` (`LOOPGUARD_BILLING_SERVICE_TOKEN`, `hmac.compare_digest()`) on `/tools/execute` & `/refunds/{resource_id}` | Direct host access or unauthenticated downstream calls |
 
 ## Implemented Security Guarantees
 
@@ -23,6 +24,7 @@ LoopGuard sits between an untrusted or fallible **Agent / LLM Policy** and **Too
 5. **Uncertain Execution (`IN_DOUBT`) Protection:** Timeouts, connection failures, or exceptions during `tool_executor` mark the reservation `IN_DOUBT` instead of `FAILED`, blocking automatic retries until explicit operator reconciliation (`reconcile()` / `POST /api/v1/reconcile`).
 6. **Operator Kill Switch:** Persisted in `lg_kill_switch` independently of any agent or policy; halts new dispatches, loop-recovery retries, tool switches, replans, and pending approval resumes while keeping `IN_DOUBT` reconciliation unambiguous.
 7. **Policy Fail-Closed Validation & OOD Fallback:** Malformed, disallowed, or low-confidence (`< 0.55`) policy outputs fail closed or fall back safely to `RuleBasedPolicy`. Model artifact SHA-256 verification resolves model-specific metadata (`<stem>_metadata.json` / `artifact_path`).
+8. **Service-to-Service Billing Boundary (`NEW-09`) & Atomic Transactional Audit (`LG-17`):** Production `docker-compose.yml` keeps the independent billing HTTP service internal-only (host port binding `127.0.0.1:8001:8001` lives only in opt-in `docker-compose.dev.yml`), while `/tools/execute` and `/refunds/{resource_id}` require `X-Service-Token` validated via `hmac.compare_digest()` against `LOOPGUARD_BILLING_SERVICE_TOKEN` (>= 16 non-placeholder bytes). Durable `SQLiteCheckpointSaver` state mutations (`save_session`, `allocate_fencing_generation`, `claim_session_for_resume`, `activate_kill_switch`, `deactivate_kill_switch`, `release_session_claim`, `delete_session`) write corresponding `lg_audit_log` entries inside the same `BEGIN IMMEDIATE` transaction, and `redact_audit_payload()` scrubs both sensitive keys (`secret`, `password`, `operator_token`, `service_token`, `x-service-token`, `approval_hmac_secret`, `api_key`, `authorization`, `credential`, `lease_token`, `private_key`, `bearer`) and embedded free-text patterns (`Authorization: ...`, `Bearer ...`, `pt_live_...`, `sk-...`, `AIza...`, basic-auth URL credentials, inline `token=`/`secret=`/`password=`/`api_key=` values) while keeping numeric `fencing_token=<N>` visible.
 
 ## Known Security & Deployment Limitations
 

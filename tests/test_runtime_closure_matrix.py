@@ -275,6 +275,24 @@ def test_exhaustive_crash_boundary_matrix_and_subprocess_restart(tmp_path: Path)
     assert len(_count_refunds(bill3)) == 1
 
 
+def _mp_post_hmac_pre_fencing_exit_worker(
+    rt_db: str, bill_db: str, task_id: str, account_id: str, amount_cents: int, lease_seconds: float
+) -> None:
+    """Spawned child worker that passes operator auth & HMAC verification, then crashes via os._exit(1) before fencing."""
+    runner = _mk_prod_runner(rt_db)
+    svc = IndependentBillingService(bill_db)
+    runner._checkpointer.allocate_fencing_generation = lambda *_a, **_kw: os._exit(1)  # type: ignore[method-assign]
+    runner.resume(
+        task_id,
+        True,
+        agent=IndependentSupportAgent(mode="destructive_refund", account_id=account_id, amount_cents=amount_cents),
+        tool_executor=svc.execute,
+        lease_seconds=lease_seconds,
+        actor="alice_admin",
+        operator_token="prod-tok-xyz",
+    )
+
+
 def test_crash_injection_at_auth_hmac_dispatch_renewal_and_reconcile(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -307,7 +325,7 @@ def test_crash_injection_at_auth_hmac_dispatch_renewal_and_reconcile(
     assert len(_count_refunds(bill_a)) == 0
     monkeypatch.undo()
 
-    # B. Crash right AFTER HMAC/binding check via aborted agent / before dispatch -> recovers cleanly once
+    # B1. Operator authentication rejection BEFORE lease claim / HMAC check
     rt_b = str(tmp_path / "fi_hmac_rt.db")
     bill_b = tmp_path / "fi_hmac_bill.db"
     svc_b = IndependentBillingService(bill_b)
@@ -321,9 +339,9 @@ def test_crash_injection_at_auth_hmac_dispatch_renewal_and_reconcile(
         available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
         max_budget=4,
     )
-    bad_verifier_runner = _mk_prod_runner(rt_b)
+    bad_auth_runner = _mk_prod_runner(rt_b)
     with pytest.raises(PermissionError):
-        bad_verifier_runner.resume(
+        bad_auth_runner.resume(
             "fi_hmac_1",
             True,
             agent=IndependentSupportAgent(mode="destructive_refund", account_id="cust_fi_b", amount_cents=1900),
@@ -334,7 +352,29 @@ def test_crash_injection_at_auth_hmac_dispatch_renewal_and_reconcile(
     assert SQLiteCheckpointSaver(rt_b).get_highest_fencing_generation("cust_fi_b") == 0
     assert len(_count_refunds(bill_b)) == 0
 
-    # Recover cleanly after auth failure
+    # B2. Fault injection AFTER valid Operator Auth AND valid HMAC/binding check (right at fencing allocation before dispatch)
+    hmac_fault_runner = _mk_prod_runner(rt_b)
+    hmac_fault_runner._checkpointer.allocate_fencing_generation = (  # type: ignore[method-assign]
+        lambda *_a, **_kw: (_ for _ in ()).throw(sqlite3.OperationalError("Injected post-HMAC pre-dispatch DB fault"))
+    )
+    with pytest.raises(sqlite3.OperationalError, match="post-HMAC"):
+        hmac_fault_runner.resume(
+            "fi_hmac_1",
+            True,
+            agent=IndependentSupportAgent(mode="destructive_refund", account_id="cust_fi_b", amount_cents=1900),
+            tool_executor=svc_b.execute,
+            actor="alice_admin",
+            operator_token="prod-tok-xyz",
+        )
+    # Audit log proves lease claim & HMAC approval decision passed before fault; zero commits & zero fencing leaked
+    b_events = [ev.get("event") for ev in _mk_prod_runner(rt_b).get_task_audit_log("fi_hmac_1")]
+    assert "approval_lease_claimed" in b_events
+    assert "human_approval_decision" in b_events
+    assert "fencing_generation_allocated" not in b_events
+    assert SQLiteCheckpointSaver(rt_b).get_highest_fencing_generation("cust_fi_b") == 0
+    assert len(_count_refunds(bill_b)) == 0
+
+    # Retrying after transient post-HMAC pre-dispatch fault recovers cleanly once
     res_b_ok = _mk_prod_runner(rt_b).resume(
         "fi_hmac_1",
         True,
@@ -345,6 +385,47 @@ def test_crash_injection_at_auth_hmac_dispatch_renewal_and_reconcile(
     )
     assert res_b_ok.trajectory.completed is True
     assert _count_refunds(bill_b) == [("cust_fi_b", 1900, 1)]
+
+    # B3. Genuine spawned subprocess os._exit(1) AFTER valid Operator Auth + HMAC + idempotency reserve (before dispatch)
+    rt_b3 = str(tmp_path / "fi_hmac_subproc_rt.db")
+    bill_b3 = tmp_path / "fi_hmac_subproc_bill.db"
+    svc_b3 = IndependentBillingService(bill_b3)
+    _mk_prod_runner(rt_b3).run(
+        task_id="fi_hmac_subproc",
+        task="Refund cust_fi_sub",
+        agent=IndependentSupportAgent(mode="destructive_refund", account_id="cust_fi_sub", amount_cents=2700),
+        tool_executor=svc_b3.execute,
+        initial_tool="issue_customer_refund",
+        initial_args={"target_id": "cust_fi_sub", "amount_cents": 2700},
+        available_actions=["CONTINUE", "ASK_HUMAN", "STOP"],
+        max_budget=4,
+    )
+    ctx = multiprocessing.get_context("spawn")
+    proc = ctx.Process(
+        target=_mp_post_hmac_pre_fencing_exit_worker,
+        args=(rt_b3, str(bill_b3), "fi_hmac_subproc", "cust_fi_sub", 2700, 0.35),
+    )
+    proc.start()
+    proc.join(timeout=15.0)
+    assert proc.exitcode == 1
+    assert SQLiteCheckpointSaver(rt_b3).get_highest_fencing_generation("cust_fi_sub") == 0
+    assert len(_count_refunds(bill_b3)) == 0
+    # Operator confirms downstream ledger is empty and reconciles aborted IN_FLIGHT slot before reclaiming expired lease
+    fp_b3 = SafetyController._call_fingerprint("issue_customer_refund", {"target_id": "cust_fi_sub", "amount_cents": 2700})
+    assert SQLiteIdempotencyStore(rt_b3).get_state(fp_b3) == "IN_FLIGHT"
+    time.sleep(0.45)
+    recovery_runner = _mk_prod_runner(rt_b3)
+    assert recovery_runner.reconcile_tool_execution("fi_hmac_subproc", fp_b3, succeeded=False, actor="alice_admin") is True
+    res_b3 = recovery_runner.resume(
+        "fi_hmac_subproc",
+        True,
+        agent=IndependentSupportAgent(mode="destructive_refund", account_id="cust_fi_sub", amount_cents=2700),
+        tool_executor=svc_b3.execute,
+        actor="alice_admin",
+        operator_token="prod-tok-xyz",
+    )
+    assert res_b3.trajectory.completed is True
+    assert _count_refunds(bill_b3) == [("cust_fi_sub", 2700, 1)]
 
     # C. Fault DURING reconciliation of IN_DOUBT -> retains IN_DOUBT fail-closed until retry succeeds
     rt_c = str(tmp_path / "fi_rec_rt.db")

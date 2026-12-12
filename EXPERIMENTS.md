@@ -60,8 +60,9 @@
     - `unseen_double_fallback_outage`: `rule_based` `0/10`, `deployed_full` `0/10`.
 - **Macro LOFO Accuracy (Domain-Agnostic Balanced Ablation):** `37.50%` (`0.3750` — lifted `polling_changing_state` LOFO `0.0000 -> 0.4054`, but degraded `delayed_recovery_retry` `0.6667 -> 0.0000` and Known-60 completion `78.33%` vs `100.00%` deployed).
 - **Calibration Summary (`AI-07`):**
-  - In-distribution `test.jsonl`: `Brier = 0.0000`, `ECE = 0.0000` (`1.0000 ± 0.0000` multi-seed accuracy across seeds `42, 101`).
-  - Held-out LOFO Mean `ECE`: `full = 0.6841`, `numeric_only = 0.5952`, `domain_agnostic_balanced = 0.6107`.
+  - In-distribution `test.jsonl`: `Brier = 0.0000`, `ECE = 0.0000` (`1.0000 ± 0.0000` multi-seed accuracy across seeds `42, 101, 202`).
+  - Held-out LOFO Mean `ECE` across seeds `42, 101, 202`: `full = 0.6841 ± 0.0000` (acc `0.2142 ± 0.0000`), `numeric_only = 0.5952 ± 0.0000` (acc `0.3968 ± 0.0000`), `domain_agnostic_balanced = 0.6107 ± 0.0000` (acc `0.3750 ± 0.0000`).
+  - **Deployment Policy (`ood_deployment_policy`):** Learned model remains **non-default** for out-of-distribution workloads (`RuleBasedPolicy` recommended default outside known scenario families).
 - **Leave-Two-Families-Out (`delayed_recovery_retry` + `polling_changing_state`):** `0/82` (`0.00%`)
 - **Root-Cause Diagnosis:**
   1. TF-IDF n-grams on task wording caused family-phrasing memorization, hurting cross-family transfer, yet numeric trajectory features alone still suffer when an action class (`REPLAN`, `ASK_HUMAN`) or edge case (`polling`, `pagination`) is absent from the remaining training families and slightly degrade runtime completion/efficiency on known families (`86.67%` vs `100%`).

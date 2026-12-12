@@ -20,6 +20,7 @@ def tool_executor(
 ### Required Guarantees & Payload Shape
 - **Argument Normalization**: In `production_mode=True`, every approved tool must declare a schema in `tool_arg_schemas` (dict schema or Pydantic `BaseModel`). Normalized arguments (including coerced types and defaults) are forwarded to `tool_executor`.
 - **Canonical Resource Fencing (`fencing_token`)**: For shared resources (`target_id`, `target`, `account_id`, `record_id`, `item_id`, `resource_id`, or `global` fallback), downstream state-changing services must atomically reject requests where `fencing_token <= highest_generation` inside the same database transaction as the mutation.
+- **Internal Service Authentication (`X-Service-Token`)**: Remote tool services (`examples/billing_http_service.py`) must remain private inside the service network (`docker-compose.yml` exposes no public billing port; `docker-compose.dev.yml` restricts optional local dev forwarding to `127.0.0.1:8001:8001`) and enforce constant-time `X-Service-Token` verification (`LOOPGUARD_BILLING_SERVICE_TOKEN` >= 16 bytes) on all mutating/query routes (`/tools/execute`, `/refunds/{resource_id}`).
 - **Request-Bound Idempotency (`idempotency_key`)**: Downstream services should persist a canonical request fingerprint `(tool_name, resource_id, normalized_args)` alongside `idempotency_key`. Reuse with identical parameters returns deduplicated success; reuse with different parameters returns an explicit conflict error (`idempotency_conflict`).
 - **Return Contract**:
   - `observation`: JSON-serializable tool output dictionary.

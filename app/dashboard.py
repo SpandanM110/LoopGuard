@@ -18,7 +18,7 @@ import streamlit as st
 
 from loopguard.adapters.durable_checkpoint import SQLiteCheckpointSaver
 from loopguard.adapters.langgraph_adapter import LoopGuardLangGraphRunner
-from loopguard.controller.recovery import SQLiteIdempotencyStore
+from loopguard.controller.recovery import SafetyController, SQLiteIdempotencyStore
 from loopguard.features.extractor import FeatureExtractor
 from loopguard.policy.model_policy import LearnedModelPolicy
 from loopguard.policy.rule_policy import RuleBasedPolicy
@@ -150,6 +150,7 @@ view = st.segmented_control(
         "Benchmarks & Generalization",
     ],
     default="Live 3-Policy Comparison",
+    key="workspace_view",
 )
 if view is None:
     view = "Live 3-Policy Comparison"
@@ -162,14 +163,15 @@ if view == "Live 3-Policy Comparison":
                 "Choose scenario to compare",
                 options=list(DEMO_PRESETS.keys()),
                 default="Demo C: Cascading Failure (Rules Fail, Adaptive Wins)",
+                key="demo_preset",
             )
             if preset is None:
                 preset = "Demo C: Cascading Failure (Rules Fail, Adaptive Wins)"
         with c_right:
-            seed = st.number_input("Scenario seed", min_value=0, max_value=999, value=100, step=1)
+            seed = st.number_input("Scenario seed", min_value=0, max_value=999, value=100, step=1, key="demo_seed")
 
         if preset == "Custom Scenario":
-            family = st.selectbox("Scenario family", list(SCENARIO_FAMILIES))
+            family = st.selectbox("Scenario family", list(SCENARIO_FAMILIES), key="custom_family")
         else:
             family = DEMO_PRESETS[preset]["family"]
 
@@ -223,21 +225,33 @@ if view == "Live 3-Policy Comparison":
                 m1.metric("Completed", "Yes" if res.trajectory.completed else "No")
                 m2.metric("Calls", f"{len(res.trajectory.events)}/{scenario.max_budget}")
                 m3.metric("Wasted", res.wasted_calls)
+                if res.trajectory.termination_reason:
+                    st.caption(f"Termination reason: `{res.trajectory.termination_reason}`")
 
                 rows = [
                     {
                         "Step": ev.step,
                         "Tool": ev.tool_name,
                         "Progress": ev.progress_delta,
-                        "Error": "Err" if ev.error else "-",
+                        "Error": ev.error or "-",
                     }
                     for ev in res.trajectory.events
                 ]
-                st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+                st.dataframe(
+                    pd.DataFrame(rows),
+                    width="stretch",
+                    hide_index=True,
+                    alt=f"Execution steps and errors for {label}",
+                )
 
                 if res.trajectory.interventions:
                     iv_df = pd.DataFrame(res.trajectory.interventions)[["step", "action", "confidence", "reason"]]
-                    st.dataframe(iv_df, width="stretch", hide_index=True)
+                    st.dataframe(
+                        iv_df,
+                        width="stretch",
+                        hide_index=True,
+                        alt=f"Policy interventions and explanations for {label}",
+                    )
 
     st.subheader("2. Progress evaluation over time & extracted signals")
     prog_df = pd.DataFrame(
@@ -248,7 +262,11 @@ if view == "Live 3-Policy Comparison":
         }
     )
     if not prog_df.empty:
-        st.line_chart(prog_df.set_index("Step")[["Progress delta", "Cumulative progress"]], width="stretch")
+        st.line_chart(
+            prog_df.set_index("Step")[["Progress delta", "Cumulative progress"]],
+            width="stretch",
+            alt="Step-by-step progress delta and cumulative task progress under adaptive recovery",
+        )
 
     sig_cols = st.columns(5)
     sig_cols[0].metric("Repeated identical calls", feats.repeated_action_count)
@@ -272,18 +290,26 @@ elif view == "Approval Queue, Kill Switch & Durable State":
     ks_col1, ks_col2, ks_col3 = st.columns([2, 1, 1], vertical_alignment="bottom")
     active_ks = runner.get_active_kill_switch()
     with ks_col1:
-        ks_reason = st.text_input("Kill switch reason", value="Emergency operator halt")
+        ks_reason = st.text_input("Kill switch reason", value="Emergency operator halt", key="ks_reason")
     with ks_col2:
         if active_ks:
-            if st.button("Deactivate kill switch", icon=":material/play_arrow:", width="stretch"):
-                runner.deactivate_kill_switch()
+            if st.button("Deactivate kill switch", icon=":material/play_arrow:", width="stretch", key="ks_deactivate_btn"):
+                runner.deactivate_kill_switch(actor="dashboard_operator")
                 st.rerun()
         else:
-            if st.button("Activate kill switch", type="primary", icon=":material/emergency_home:", width="stretch"):
+            if st.button("Activate kill switch", type="primary", icon=":material/emergency_home:", width="stretch", key="ks_activate_btn"):
                 runner.activate_kill_switch(reason=ks_reason, actor="dashboard_operator")
                 st.rerun()
     with ks_col3:
-        target_id = st.text_input("Target ID", value="acc_demo_42")
+        target_id = st.text_input("Target ID", value="acc_demo_42", key="target_id_input")
+
+    target_fp = runner.idempotency_store.get_state(
+        SafetyController._call_fingerprint("execute_sensitive_action", {"target_id": target_id})
+    )
+    ds1, ds2, ds3 = st.columns(3)
+    ds1.metric("Resource fencing generation", saver.get_highest_fencing_generation(target_id))
+    ds2.metric("Target idempotency state", target_fp)
+    ds3.metric("Kill switch status", "ACTIVE" if active_ks else "Inactive")
 
     if active_ks:
         st.error(
@@ -292,7 +318,7 @@ elif view == "Approval Queue, Kill Switch & Durable State":
             icon=":material/block:",
         )
 
-    if st.button("Launch reproducible destructive operation", icon=":material/rocket_launch:"):
+    if st.button("Launch reproducible destructive operation", icon=":material/rocket_launch:", key="launch_hitl_btn"):
         task_id = f"demo_hitl_{st.session_state.hitl_task_counter}"
         st.session_state.hitl_task_counter += 1
         res = runner.run(
@@ -349,11 +375,11 @@ elif view == "Approval Queue, Kill Switch & Durable State":
                 )
             a1, a2, a3, a4 = st.columns([2, 1, 1, 1], vertical_alignment="bottom")
             with a1:
-                actor_name = st.text_input("Authenticated actor", value="alice_admin")
+                actor_name = st.text_input("Authenticated actor", value="alice_admin", key="actor_name_input")
             with a2:
-                ttl_sec = st.number_input("Approval TTL override (s)", min_value=5, max_value=3600, value=300)
+                ttl_sec = st.number_input("Approval TTL override (s)", min_value=5, max_value=3600, value=300, key="ttl_override_input")
             with a3:
-                if st.button("Approve & Resume", type="primary", icon=":material/check:", width="stretch"):
+                if st.button("Approve & Resume", type="primary", icon=":material/check:", width="stretch", key="approve_resume_btn"):
                     fresh_runner = LoopGuardLangGraphRunner(
                         policy=RuleBasedPolicy(),
                         approved_tools={"execute_sensitive_action"},
@@ -379,7 +405,7 @@ elif view == "Approval Queue, Kill Switch & Durable State":
                     }
                     st.rerun()
             with a4:
-                if st.button("Reject", icon=":material/close:", width="stretch"):
+                if st.button("Reject", icon=":material/close:", width="stretch", key="reject_resume_btn"):
                     fresh_runner = LoopGuardLangGraphRunner(
                         policy=RuleBasedPolicy(),
                         approved_tools={"execute_sensitive_action"},
@@ -417,14 +443,32 @@ elif view == "Approval Queue, Kill Switch & Durable State":
         if last.get("last_observation"):
             st.json(last["last_observation"])
         if last["audit_log"]:
-            st.dataframe(pd.DataFrame(last["audit_log"]), width="stretch", hide_index=True)
+            st.dataframe(
+                pd.DataFrame(last["audit_log"]),
+                width="stretch",
+                hide_index=True,
+                alt="Ordered security audit events for the executed operation",
+            )
+    if active_tid:
+        persisted_audit = saver.get_audit_log(active_tid)
+        if persisted_audit:
+            st.caption(f"SQLite durable `lg_audit_log` rows for `{active_tid}` ({len(persisted_audit)} events)")
+            st.dataframe(
+                pd.DataFrame(persisted_audit),
+                width="stretch",
+                hide_index=True,
+                alt="Persisted SQLite audit log records surviving restarts",
+            )
 
 else:
-    st.subheader("1. Aggregate benchmark across 12 scenario families (420 tasks)")
     bench_data = _load_json(str(ROOT_DIR / "benchmarks/results/p2_400_benchmark.json"))
     ablation_data = _load_json(str(ROOT_DIR / "benchmarks/results/p2_ablations.json"))
     lofo_data = _load_json(str(ROOT_DIR / "benchmarks/results/leave_one_family_out.json"))
     l2fo_data = _load_json(str(ROOT_DIR / "benchmarks/results/leave_family_out.json"))
+
+    total_bench = bench_data.get("total_tasks", 480) if bench_data else 480
+    total_fams = bench_data.get("scenario_families", 12) if bench_data else 12
+    st.subheader(f"1. Aggregate benchmark across {total_fams} scenario families ({total_bench} tasks)")
 
     if bench_data:
         configs = bench_data["configurations"]
@@ -443,24 +487,41 @@ else:
         comp_df = pd.DataFrame(comp_rows)
         b1, b2 = st.columns([3, 2])
         with b1:
-            st.dataframe(comp_df, width="stretch", hide_index=True)
+            st.dataframe(
+                comp_df,
+                width="stretch",
+                hide_index=True,
+                alt="Benchmark comparison of task completion, recovery success, and false interventions across 480 tasks",
+            )
         with b2:
             st.bar_chart(
                 comp_df.set_index("Configuration")[["TCR (%)", "RSR (%)", "WCR (%)"]],
                 width="stretch",
+                alt="Task completion, recovery success, and wasted call reduction rates by configuration",
+            )
+        paired = bench_data.get("paired_comparison_outcome_vs_rule")
+        if paired:
+            st.caption(
+                f"Paired comparison (Outcome-Supervised vs Rule-Based): +{paired['paired_tcr_diff_pp']} pp TCR "
+                f"({paired['only_outcome_supervised_pass']} only adaptive passes, {paired['only_rule_based_pass']} only rule passes)."
             )
 
-    st.subheader("2. Cross-Family Generalization (Honest Out-of-Distribution Results)")
+    st.subheader("2. Cross-Family Generalization & Calibration (Honest Out-of-Distribution Results)")
     g1, g2 = st.columns(2)
     with g1:
         if lofo_data:
             num_acc = lofo_data.get("macro_lofo_numeric_only_accuracy")
             delta_str = f"+{(num_acc - lofo_data['macro_leave_one_family_out_accuracy']) * 100:.2f}% w/o TF-IDF" if num_acc else None
+            cal = lofo_data.get("calibration_summary", {})
+            id_ece = cal.get("in_distribution_test", {}).get("ece")
+            ood_ece = cal.get("lofo_mean_ece", {}).get("full")
             st.metric(
                 "Macro Leave-One-Family-Out (12 families)",
                 f"{lofo_data['macro_leave_one_family_out_accuracy'] * 100:.2f}%",
                 delta=delta_str,
             )
+            if id_ece is not None and ood_ece is not None:
+                st.caption(f"Expected Calibration Error (ECE): In-distribution = {id_ece:.4f} vs LOFO OOD mean = {ood_ece:.4f}")
             lofo_rows = [
                 {
                     "Held-out family": fam,
@@ -471,7 +532,12 @@ else:
                 }
                 for fam, s in lofo_data["per_family"].items()
             ]
-            st.dataframe(pd.DataFrame(lofo_rows), width="stretch", hide_index=True)
+            st.dataframe(
+                pd.DataFrame(lofo_rows),
+                width="stretch",
+                hide_index=True,
+                alt="Per-family leave-one-family-out accuracy and confidence scores",
+            )
     with g2:
         if l2fo_data:
             st.metric(

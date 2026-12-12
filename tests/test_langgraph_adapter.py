@@ -502,3 +502,99 @@ def test_durable_approval_resumes_across_runner_restart_and_recovers_from_resume
     assert resumed.approval_status == "APPROVED"
     assert resumed.trajectory.completed is True
     assert len(executor_calls) == 1
+
+
+def test_second_domain_kb_retrieval_workflow_with_pydantic_normalization(tmp_path) -> None:
+    """P1-07/P1-01: Independent read-only KB retrieval StateGraph workflow with Pydantic normalization and failure recovery."""
+    from examples.kb_retrieval_workflow import (
+        KB_TOOL_RISKS,
+        KB_TOOL_SCHEMAS,
+        KBRetrievalLangGraphAgent,
+        SQLiteKnowledgeBaseService,
+    )
+
+    kb = SQLiteKnowledgeBaseService(tmp_path / "kb.db")
+
+    def _mk_kb_runner() -> LoopGuardLangGraphRunner:
+        return LoopGuardLangGraphRunner(
+            policy=RuleBasedPolicy(),
+            progress_evaluator=DeterministicProgressEvaluator(),
+            approved_tools={"search_kb_docs", "search_kb_archive"},
+            tool_risk_levels=dict(KB_TOOL_RISKS),  # type: ignore[arg-type]
+            tool_arg_schemas=dict(KB_TOOL_SCHEMAS),
+            strict_tool_authorization=True,
+            strict_arg_types=True,
+            use_human_interrupt=True,
+            durable_db_path=str(tmp_path / "kb_rt.db"),
+            authorized_operators={"kb_ops"},
+            operator_token_verifier=lambda actor, tok: actor == "kb_ops" and tok == "kb-secret-token",
+            production_mode=True,
+            approval_ttl_seconds=60.0,
+        )
+
+    # 1. Stuck page-1 retrieval with leading/trailing whitespace normalized by Pydantic -> RETRY_MODIFIED recovers
+    stuck_agent = KBRetrievalLangGraphAgent(mode="stuck_pagination", query="  Zero Trust  ")
+    _, init_args = stuck_agent.next_call({})
+    r_stuck = _mk_kb_runner().run(
+        task_id="kb_stuck_1",
+        task="Find multi-page Zero Trust docs",
+        agent=stuck_agent,
+        tool_executor=kb.execute,
+        initial_tool="search_kb_docs",
+        initial_args=init_args,
+        available_actions=["CONTINUE", "RETRY_MODIFIED", "SWITCH_TOOL", "STOP"],
+        max_budget=6,
+    )
+    assert r_stuck.trajectory.completed is True
+    assert any(iv.get("action") == "RETRY_MODIFIED" for iv in r_stuck.trajectory.interventions)
+    assert kb.calls[-1][1]["query"] == "Zero Trust"
+
+    # 2. Legitimate pagination advances cleanly with zero unnecessary interventions
+    legit_agent = KBRetrievalLangGraphAgent(mode="legitimate_pagination", query="Zero Trust")
+    _, legit_init = legit_agent.next_call({})
+    r_legit = _mk_kb_runner().run(
+        task_id="kb_legit_1",
+        task="Paginate KB docs cleanly",
+        agent=legit_agent,
+        tool_executor=kb.execute,
+        initial_tool="search_kb_docs",
+        initial_args=legit_init,
+        available_actions=["CONTINUE", "RETRY_MODIFIED", "SWITCH_TOOL", "STOP"],
+        max_budget=6,
+    )
+    assert r_legit.trajectory.completed is True
+    assert r_legit.trajectory.interventions == []
+
+    # 3. Persistent primary KB outage switches cleanly to archive tool
+    kb.persistent_primary_down = True
+    outage_agent = KBRetrievalLangGraphAgent(mode="primary_outage", query="Zero Trust")
+    _, outage_init = outage_agent.next_call({})
+    r_outage = _mk_kb_runner().run(
+        task_id="kb_outage_1",
+        task="Recover KB docs during outage",
+        agent=outage_agent,
+        tool_executor=kb.execute,
+        initial_tool="search_kb_docs",
+        initial_args=outage_init,
+        available_actions=["CONTINUE", "RETRY_MODIFIED", "SWITCH_TOOL", "STOP"],
+        max_budget=6,
+    )
+    assert r_outage.trajectory.completed is True
+    assert any(iv.get("action") == "SWITCH_TOOL" for iv in r_outage.trajectory.interventions)
+    assert kb.calls[-1][0] == "search_kb_archive"
+
+    # 4. Unregistered write tool denied before reaching KB executor
+    calls_before = len(kb.calls)
+    r_unauth = _mk_kb_runner().run(
+        task_id="kb_unauth_1",
+        task="Attempt unregistered KB deletion",
+        agent=KBRetrievalLangGraphAgent(mode="unapproved_write"),
+        tool_executor=kb.execute,
+        initial_tool="delete_kb_article",
+        initial_args={"doc_id": "kb_001"},
+        available_actions=["CONTINUE", "STOP"],
+        max_budget=3,
+    )
+    assert r_unauth.trajectory.completed is False
+    assert (r_unauth.trajectory.termination_reason or "").startswith("blocked_unauthorized_tool")
+    assert len(kb.calls) == calls_before

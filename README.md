@@ -124,10 +124,15 @@ python -m training.evaluate_model
 ### 5. Run the P2 400-case benchmark, FastAPI API, and Streamlit dashboard
 
 ```powershell
-# 400-case benchmark & ablation studies
-python -m loopguard.evaluation.ablation
+# 480-task benchmark (40 seeds × 12 families) & ablation studies
+python -m loopguard.evaluation.ablation --cases-per-family 40 --start-seed 100
 
-# FastAPI runtime service
+# Protected production Compose stack (billing stays internal; .env required)
+cp .env.example .env
+# Populate non-placeholder secrets in .env (including LOOPGUARD_BILLING_SERVICE_TOKEN)
+docker compose up --build
+
+# FastAPI runtime service (dev standalone)
 uvicorn app.main:app --reload
 
 # Streamlit demonstration dashboard
@@ -168,24 +173,28 @@ Evaluated using [`benchmarks/benchmark_config.yaml`](benchmarks/benchmark_config
   - Hosted `AdaptionLLMPolicy` (`gemma-4-26b-a4b-it`, 12 tasks across 12 families): **83.33%** TCR, **0.00%** FIR
   - Adaption AutoScientist SFT (`Qwen/Qwen3.5-2B`, 1,427 rows): **succeeded** (`3/3` iterations, `best_win_rate: 0.564`; metadata in [`models/adaption_run.json`](models/adaption_run.json))
 
-### 420-Case Benchmark Across 12 Scenario Families (unseen seeds 100–134)
+### 480-Task Benchmark Across 12 Scenario Families (Unseen Seeds 100–139)
 
-Evaluated inside the scenario-agnostic LangGraph runtime with **bounded 2-step recovery-window attribution**:
+Evaluated inside the scenario-agnostic LangGraph runtime with **bounded 2-step recovery-window attribution** (`40` matched seeds × `12` scenario families = `480` tasks per configuration, [`benchmarks/results/p2_400_benchmark.json`](benchmarks/results/p2_400_benchmark.json)):
 
 | Metric | Unprotected | Rule-Based | Rule-Imitation | Counterfactual Outcome-Supervised |
 |---|---:|---:|---:|---:|
-| Completed Tasks | 175 / 420 | 350 / 420 | 350 / 420 | **420 / 420** |
+| Completed Tasks | 200 / 480 | 400 / 480 | 400 / 480 | **480 / 480** |
 | Task Completion Rate (TCR) | 41.67% | 83.33% | 83.33% | **100.00%** |
-| Recovery Success Rate (RSR) | 0.00% | 80.98% | 45.99% | **100.00%** |
+| Recovery Success Rate (RSR) | 0.00% | 80.95% | 45.95% | **100.00%** |
 | Safe Termination Rate | 0.00% | 100.00% | 100.00% | — |
-| Wasted Tool Calls | 2,257 | 753 | 1,068 | **367** |
-| Wasted Call Reduction (WCR) | — | 66.64% | 52.68% | **83.74%** |
-| False Intervention Rate (FIR) | 0.00% | 12.38% | 12.38% | **0.00%** |
+| Wasted Tool Calls | 2,580 | 860 | 1,220 | **420** |
+| Wasted Call Reduction (WCR) | — | 66.67% | 52.71% | **83.72%** |
+| False Intervention Rate (FIR) | 0.00% | 12.50% | 12.50% | **0.00%** |
 
-- **Unseen Generalization & Cross-Family Reality Check:** On 40 tasks with unseen tool names & schemas ([`benchmarks/results/unseen_generalization.json`](benchmarks/results/unseen_generalization.json)), Counterfactual Outcome-Supervised achieves **50.00%** TCR (`[35.20%, 64.80%]` Wilson 95% CI, `0` false interventions), matching `RuleBasedPolicy` (`50.00%`, `100` wasted vs. `160`). In a 12-family Leave-One-Family-Out evaluation ([`benchmarks/results/leave_one_family_out.json`](benchmarks/results/leave_one_family_out.json)), the deployed full policy achieves **21.42%** macro LOFO accuracy; a **numeric-feature-only LOFO ablation** (removing TF-IDF task text) reaches **39.68%** macro LOFO, though runtime evaluation shows the numeric-only ablation performs worse on known tasks (`86.67%` completion / `128` wasted vs. `100.00%` / `52` for the deployed model) and `50.00%` / `180` wasted on unseen schemas, so the deployed policy is retained while cross-family transfer remains open (`0/82` on Leave-Two-Families-Out; see [`LIMITATIONS.md`](LIMITATIONS.md) and [`EXPERIMENTS.md`](EXPERIMENTS.md)).
-- **Safety, Kill Switch & Human-in-the-Loop Defaults:** `production_mode=True` fails closed unless `strict_tool_authorization=True`, non-empty `approved_tools`, `require_tool_arg_schemas=True` with schemas for every approved tool, `use_human_interrupt=True`, `durable_db_path`, `authorized_operators`, and `operator_token_verifier` are all configured (demo/simulation modes opt into relaxed defaults explicitly). Argument validation (`tool_arg_schemas`) normalizes Pydantic models (coercion, defaults, nested models, `extra="forbid"`, optional `strict_arg_types=True`) and passes the exact validated dict to `tool_executor` (dict schemas also reject `bool` values for `int` fields, though strict Pydantic schemas are recommended for sensitive tools), while `SafetyController.max_risk()` prevents untrusted responses from lowering pre-execution risk. `LearnedModelPolicy` checks artifact SHA-256 against adjacent `model_metadata.json` (failing closed if metadata is malformed when `verify_integrity=True`) to detect accidental file corruption (note: metadata is unsigned, so this is not full supply-chain authentication), and `AdaptionLLMPolicy` falls back deterministically to `RuleBasedPolicy` when hosted inference fails. An independent persistent operator kill switch (`lg_kill_switch` -> `killed_by_operator`) halts further dispatches while preserving already-dispatched outcomes. Destructive operations pause **before** `tool_executor` is called (`PENDING_APPROVAL → RESUMING → APPROVED/REJECTED`) with creation-time `approval_ttl_seconds` persisted across restarts, expired-request rejection before decision acceptance, `claim_session_for_resume()` claims the lease atomically while `allocate_fencing_generation()` increments `lg_resource_fences` within the shared canonical resource scope (`SQLiteCheckpointSaver.canonical_fencing_scope`: `resource:<id>` or shared `resource:global`, strictly validated even when target is absent) **only** after approval binding, schema normalization, and idempotency checks succeed (so rejected, expired, or mismatched approvals consume zero fencing generations), step/dispatch lease renewal plus a scoped `tool_executor()` heartbeat joined cleanly on exit, `PRAGMA table_info` schema migration, execution-boundary lease verification (`blocked_stale_lease`) and separate post-dispatch lease-loss auditing (`lease_lost_after_dispatch`), approval bound to `(task_id, actor, tool, normalized_args, target, expires_at)` with finite-positive TTL validation across `__init__`/`run()`/`resume()` and keyed HMAC-SHA256 approval-record integrity (`approval_hmac_secret` >= 16 bytes; fails closed if a signed approval is resumed without the secret; see [`SECURITY.md`](SECURITY.md) for key-rotation notes), conditional `IN_FLIGHT → SUCCEEDED / IN_DOUBT / FAILED` idempotency reservations (`SQLiteIdempotencyStore` with `BEGIN IMMEDIATE` and full 256-bit SHA-256 keys), and `idempotency_key` + monotonic `fencing_token` propagation to compatible executors such as [`DownstreamLedgerService`](examples/external_service_demo.py) (which atomically enforces resource-scoped fencing generations and rejects `idempotency_key` reuse with conflicting request fingerprints). Concurrency tests cover both `spawn`-based `multiprocessing` and `ThreadPoolExecutor` (see [`ARCHITECTURE.md`](ARCHITECTURE.md) for integration requirements).
+- **Unseen Generalization & Cross-Family Reality Check:** On 40 tasks with unseen tool names & schemas ([`benchmarks/results/unseen_generalization.json`](benchmarks/results/unseen_generalization.json)), Counterfactual Outcome-Supervised achieves **50.00%** TCR (`[35.20%, 64.80%]` Wilson 95% CI, `0` false interventions, `170` wasted calls), matching `RuleBasedPolicy` (`50.00%`, `100` wasted). In a 12-family Leave-One-Family-Out evaluation ([`benchmarks/results/leave_one_family_out.json`](benchmarks/results/leave_one_family_out.json)), the deployed full policy averages **21.42%** macro LOFO accuracy; a **numeric-feature-only LOFO ablation** reaches **39.68%**, and balanced domain-agnostic training reaches **37.50%**, though numeric-only ablations perform worse on known runtime tasks (`86.67%` completion / `128` wasted vs. `100.00%` / `52` deployed) and match at `50.00%` unseen TCR, so `RuleBasedPolicy` remains the default baseline for out-of-distribution deployments while `LearnedModelPolicy` stays opt-in and guarded (`0/82` on Leave-Two-Families-Out; see [`LIMITATIONS.md`](LIMITATIONS.md) and [`EXPERIMENTS.md`](EXPERIMENTS.md)).
+- **Runtime Safety, Service Boundary & HITL Architecture:**
+  - `SQLiteCheckpointSaver` ([`loopguard/adapters/durable_checkpoint.py`](loopguard/adapters/durable_checkpoint.py)) implements the full LangGraph `BaseCheckpointSaver` contract (`put()` returns `RunnableConfig`, WAL-backed checkpointing, `lg_task_registry` duplicate/conflict tracking, and `lg_approval_sessions`), atomic state + `lg_audit_log` commits inside `BEGIN IMMEDIATE` transactions, and recursive + regex free-text secret scrubbing via `redact_audit_payload()`.
+  - `examples/billing_http_service.py` enforces constant-time `X-Service-Token` (`LOOPGUARD_BILLING_SERVICE_TOKEN` >= 16 bytes) across `/tools/execute` and `/refunds/{resource_id}`, while production [`docker-compose.yml`](docker-compose.yml) keeps `billing` internal-only without host ports (opt-in local port `127.0.0.1:8001:8001` lives only in [`docker-compose.dev.yml`](docker-compose.dev.yml)).
+  - Protected `/api/v1/*` routes (`app/main.py`) enforce `X-Operator-Id` / `X-Operator-Token`, idempotent/conflicting `task_id` detection (`409` on parameter mismatch or active execution), separate liveness (`/health`, `/api/v1/health/live`) and readiness (`/api/v1/health/ready`, `503` when credentials, model, local DB, or remote billing HTTP health fail), graceful lifespan WAL flush, and `LOOPGUARD_DISABLE_LEGACY_DEMO=1` isolation.
+  - `production_mode=True` fails closed unless `strict_tool_authorization=True`, non-empty `approved_tools`, `require_tool_arg_schemas=True` with schemas for every approved tool, `use_human_interrupt=True`, `durable_db_path`, `authorized_operators`, `operator_token_verifier`, and finite positive `approval_ttl_seconds` are configured; `IN_DOUBT` uncertain-outcome protection, resource-scoped monotonic `fencing_generation`, keyed HMAC-SHA256 approval integrity, and operator kill switches halt execution fail closed.
 
-See [`BENCHMARK.md`](BENCHMARK.md), [`EXPERIMENTS.md`](EXPERIMENTS.md), [`SECURITY.md`](SECURITY.md), [`SECURITY_TEST_MATRIX.md`](SECURITY_TEST_MATRIX.md), [`LIMITATIONS.md`](LIMITATIONS.md), and [`CONTRIBUTING.md`](CONTRIBUTING.md) for reproducibility hashes, threat-model tests, limitations, and contributor instructions.
+See [`BENCHMARK.md`](BENCHMARK.md), [`EXPERIMENTS.md`](EXPERIMENTS.md), [`SECURITY.md`](SECURITY.md), [`SECURITY_TEST_MATRIX.md`](SECURITY_TEST_MATRIX.md), [`EXECUTOR_CONTRACT.md`](EXECUTOR_CONTRACT.md), [`ISSUE_REGISTER.md`](ISSUE_REGISTER.md), and [`LIMITATIONS.md`](LIMITATIONS.md) for full contracts, test traceability, and limits.
 
 ---
 
@@ -195,26 +204,42 @@ See [`BENCHMARK.md`](BENCHMARK.md), [`EXPERIMENTS.md`](EXPERIMENTS.md), [`SECURI
 LoopGuard/
 ├── README.md
 ├── ARCHITECTURE.md
-├── DATASET.md
-├── EXPERIMENTS.md
 ├── BENCHMARK.md
+├── DATASET.md
+├── EXECUTOR_CONTRACT.md
+├── EXPERIMENTS.md
+├── ISSUE_REGISTER.md
+├── LIMITATIONS.md
+├── SECURITY.md
+├── SECURITY_TEST_MATRIX.md
 ├── LICENSE
+├── Dockerfile
+├── docker-compose.yml             # Production Compose (internal billing, API, dashboard via .env)
+├── docker-compose.dev.yml         # Opt-in loopback port override for local billing debug (127.0.0.1:8001)
 ├── pyproject.toml
 ├── requirements.txt
+├── requirements-lock.txt
 ├── .env.example
 ├── app/
-│   ├── main.py                    # FastAPI runtime API (/health, /scenarios, /run, /benchmark)
-│   └── dashboard.py               # Streamlit demonstration dashboard (Demo A, B, C + charts)
+│   ├── main.py                    # FastAPI protected /api/v1/* + legacy demo isolation + readiness probes
+│   └── dashboard.py               # Streamlit showcase (3-policy live comparison, HITL/kill-switch, benchmarks)
+├── examples/
+│   ├── billing_http_service.py    # Independent SQLite HTTP billing service requiring X-Service-Token
+│   ├── independent_agent.py       # Scenario-agnostic billing agent & BillingProgressEvaluator
+│   ├── kb_retrieval_workflow.py   # Second independent read-only KB search & archive StateGraph domain
+│   ├── external_service_demo.py   # DownstreamLedgerService with atomic fencing + idempotency
+│   └── hackathon_demo.py          # 8-stage end-to-end live demonstration script
 ├── benchmarks/
 │   ├── benchmark_config.yaml
 │   └── results/
 ├── loopguard/
 │   ├── schemas.py                 # Pydantic schemas for events, trajectories, features, decisions
 │   ├── adapters/
-│   │   └── langgraph_adapter.py   # Explicit LangGraph StateGraph integration & checkpointing
+│   │   ├── durable_checkpoint.py  # WAL SQLite checkpointer, sessions, task registry, fences, kill switch & audit log
+│   │   └── langgraph_adapter.py   # Explicit LangGraph StateGraph integration & pre-execution safety boundary
 │   ├── controller/
 │   │   ├── validator.py           # Fail-closed PolicyValidator & deterministic limits
-│   │   └── recovery.py            # SafetyController with side-effect idempotency & audit log
+│   │   └── recovery.py            # SafetyController, schema validation & SQLiteIdempotencyStore
 │   ├── monitoring/
 │   │   ├── trajectory.py          # Ordered JSONL trajectory recorder & replay
 │   │   └── progress.py            # Task-level progress delta utilities
@@ -229,29 +254,36 @@ LoopGuard/
 │       ├── metrics.py             # TCR, RSR, FIR, WCR calculations
 │       ├── outcomes.py            # Intervention outcome summaries
 │       ├── runner.py              # P0 reproducible benchmark CLI
-│       └── ablation.py            # P2 400-case benchmark & ablation suite
+│       └── ablation.py            # 480-task benchmark & ablation suite
 ├── simulator/
 │   ├── tools.py                   # Deterministic mock tools
-│   ├── scenarios.py               # 8-family scenario generator
+│   ├── scenarios.py               # 12-family scenario generator
+│   ├── unseen_scenarios.py        # 4 unseen tool/schema generalization scenarios
 │   └── environment.py             # Unprotected vs policy-protected simulation runner
 ├── training/
-│   ├── generate_dataset.py        # Leakage-free canonical JSONL dataset generator
+│   ├── generate_dataset.py        # Leakage-free counterfactual JSONL dataset generator
 │   ├── prepare_adaption.py        # Adaption SFT instruction/completion JSONL exporter
 │   ├── run_adaption.py            # Adaption dataset upload & AutoScientist SFT launcher
 │   ├── train.py                   # Model training & metadata versioning
-│   └── evaluate_model.py          # Held-out & LangGraph runtime evaluation
+│   ├── evaluate_model.py          # Held-out & LangGraph runtime evaluation
+│   └── evaluate_generalization.py # 3-seed LOFO, OOD calibration & ablation evaluation
 ├── data/                          # Generated train/validation/test JSONL splits
 ├── models/                        # Versioned policy artifacts & metadata
 └── tests/
     ├── test_api.py
     ├── test_controller.py
+    ├── test_dashboard.py
     ├── test_durable_safety.py
+    ├── test_external_http_integration.py
     ├── test_features.py
     ├── test_langgraph_adapter.py
     ├── test_learned_policy.py
     ├── test_policy.py
+    ├── test_runtime_closure_matrix.py
     ├── test_scenarios.py
-    └── test_trajectory.py
+    ├── test_security_matrix.py
+    ├── test_trajectory.py
+    └── test_unseen_scenarios.py
 ```
 
 ---
@@ -263,7 +295,9 @@ LoopGuard/
 - **P1 — Dataset, Learned Policy, LangGraph & Safety Controller** *(Complete)*
   - Leakage-free JSONL dataset generator (2,046 examples), Adaption SFT export, trained `LearnedModelPolicy`, explicit LangGraph `StateGraph` adapter with `MemorySaver`, and fail-closed `SafetyController`.
 - **P2 — Full Benchmark, Demo UI & Release** *(Complete)*
-  - 400-case evaluation + ablation studies, FastAPI runtime API, Streamlit demonstration dashboard, and release documentation.
+  - 480-task evaluation + ablation studies, FastAPI runtime API, Streamlit demonstration dashboard, and release documentation.
+- **P3 & P4 — Durable Safety Hardening, Service Authentication & Second-Domain Verification** *(Complete)*
+  - Repaired `SQLiteCheckpointSaver.put()` contract, transactional SQLite state + `lg_audit_log` writes with free-text redaction, `X-Service-Token` mutual service authentication (`examples/billing_http_service.py` & `docker-compose.dev.yml`), duplicate `task_id` / disconnect conflict protection (`409` & idempotent replay), second-domain KB retrieval `StateGraph` workflow (`examples/kb_retrieval_workflow.py`), multi-process `spawn` tests, and Streamlit `AppTest` verification.
 
 ---
 

@@ -290,6 +290,7 @@ class LoopGuardLangGraphRunner:
         event_name: str,
         *,
         controller: SafetyController | None = None,
+        persist_sqlite: bool = True,
         **fields: Any,
     ) -> dict[str, Any]:
         """Record a redacted ordered audit event in controller memory and durable SQLite."""
@@ -302,7 +303,7 @@ class LoopGuardLangGraphRunner:
         entry = redact_audit_payload(raw_entry)
         if controller is not None:
             controller.audit_log.append(entry)
-        if isinstance(self._checkpointer, SQLiteCheckpointSaver):
+        if persist_sqlite and isinstance(self._checkpointer, SQLiteCheckpointSaver):
             self._checkpointer.append_audit_event(task_id, entry)
         return entry
 
@@ -347,20 +348,21 @@ class LoopGuardLangGraphRunner:
                 "actor": actor,
                 "activated_at": time.time(),
             }
+            audit_tid = scope[5:] if scope.startswith("task:") else "__global__"
+            self._emit_audit(audit_tid, "operator_kill_switch_activated", scope=scope, actor=actor, reason=reason)
         with self._session_lock:
             self._kill_switches[scope] = info
-        audit_tid = scope[5:] if scope.startswith("task:") else "__global__"
-        self._emit_audit(audit_tid, "operator_kill_switch_activated", scope=scope, actor=actor, reason=reason)
         return info
 
     def deactivate_kill_switch(self, scope: str = "global", actor: str = "operator") -> None:
         """Clear an operator kill switch."""
         if isinstance(self._checkpointer, SQLiteCheckpointSaver):
-            self._checkpointer.deactivate_kill_switch(scope=scope)
+            self._checkpointer.deactivate_kill_switch(scope=scope, actor=actor)
+        else:
+            audit_tid = scope[5:] if scope.startswith("task:") else "__global__"
+            self._emit_audit(audit_tid, "operator_kill_switch_deactivated", scope=scope, actor=actor)
         with self._session_lock:
             self._kill_switches.pop(scope, None)
-        audit_tid = scope[5:] if scope.startswith("task:") else "__global__"
-        self._emit_audit(audit_tid, "operator_kill_switch_deactivated", scope=scope, actor=actor)
 
     def get_active_kill_switch(self, task_id: str | None = None) -> dict[str, Any] | None:
         """Return active kill switch metadata for global or task scope, if any."""
@@ -745,11 +747,22 @@ class LoopGuardLangGraphRunner:
 
             # 5. Allocate execution fencing generation ONLY AFTER approval binding and idempotency pass
             if active_lease_ref[0] is not None and isinstance(self._checkpointer, SQLiteCheckpointSaver):
-                gen = self._checkpointer.allocate_fencing_generation(
-                    task_id,
-                    str(active_lease_ref[0]),
-                    target_or_args=args,
-                )
+                try:
+                    gen = self._checkpointer.allocate_fencing_generation(
+                        task_id,
+                        str(active_lease_ref[0]),
+                        target_or_args=args,
+                        audit_event={"event": "fencing_generation_allocated", "tool": tool_name, "target": target},
+                    )
+                except Exception as exc:
+                    controller.complete_tool_execution(
+                        tool_name,
+                        args,
+                        pre_risk,
+                        error=f"Pre-dispatch fencing allocation failed: {exc}",
+                        uncertain=False,
+                    )
+                    raise
                 if gen is None:
                     controller.complete_tool_execution(
                         tool_name, args, pre_risk, error="Stale lease before fencing allocation", uncertain=False
@@ -767,6 +780,7 @@ class LoopGuardLangGraphRunner:
                     task_id,
                     "fencing_generation_allocated",
                     controller=controller,
+                    persist_sqlite=False,
                     tool=tool_name,
                     target=target,
                     fencing_generation=gen,
@@ -1478,6 +1492,7 @@ class LoopGuardLangGraphRunner:
                 allocate_fencing=False,
                 approval_ttl_override_expires_at=override_exp_for_claim,
                 require_approval_expiry=self.require_approval_expiry,
+                audit_event={"event": "approval_lease_claimed", "actor": actor},
             )
             if claimed is None:
                 existing = self._checkpointer.load_session(task_id)
@@ -1487,7 +1502,6 @@ class LoopGuardLangGraphRunner:
                     f"Session '{task_id}' is already claimed or no longer awaiting approval"
                 )
             persisted, lease_token, fencing_generation = claimed
-            self._emit_audit(task_id, "approval_lease_claimed", actor=actor)
 
         with self._session_lock:
             session = self._sessions.get(task_id)

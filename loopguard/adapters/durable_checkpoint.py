@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
 import threading
 import time
@@ -30,16 +31,67 @@ _SENSITIVE_AUDIT_KEYS = (
     "secret",
     "password",
     "operator_token",
+    "service_token",
+    "x-service-token",
     "approval_hmac_secret",
     "api_key",
     "authorization",
     "credential",
     "lease_token",
+    "private_key",
+    "bearer",
+)
+
+_AUDIT_TEXT_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^:/@\s]+:)[^@\s]+(@)"),
+        r"\1[REDACTED]\2",
+    ),
+    (
+        re.compile(
+            r"(?i)\b(authorization)\s*:\s*(?:(?:bearer|basic|token)\s+)?(?:'[^']*'|\"[^\"]*\"|[^\s,;\")}\]]+)"
+        ),
+        r"\1: [REDACTED]",
+    ),
+    (
+        re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._\-+/=]{6,}"),
+        r"\1 [REDACTED]",
+    ),
+    (
+        re.compile(
+            r"\b(?:pt_live|pt_test|sk_live|sk_test|pk_live|pk_test|rk_live|rk_test|ghp|gho|ghu|ghs|glpat|xoxb|xoxp|xoxa|xoxr|AKIA)_[A-Za-z0-9_\-]{6,}"
+        ),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}"),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(r"\bAIza[0-9A-Za-z\-_]{16,}"),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?i)\b(?!fencing_token\s*[:=]\s*\d+\b)"
+            r"([a-z0-9_]*(?:token|secret|password|passwd|api_key|apikey|hmac|credential|private_key)[a-z0-9_]*)"
+            r"\s*([:=])\s*(?:'[^']*'|\"[^\"]*\"|[^\s,;\")}\]]+)"
+        ),
+        r"\1\2[REDACTED]",
+    ),
 )
 
 
+def _redact_audit_text(text: str) -> str:
+    """Scrub embedded tokens, authorization headers, API keys, and inline secrets from free text."""
+    redacted = text
+    for pattern, repl in _AUDIT_TEXT_SECRET_PATTERNS:
+        redacted = pattern.sub(repl, redacted)
+    return redacted
+
+
 def redact_audit_payload(obj: Any) -> Any:
-    """Recursively redact sensitive credential/secret fields before writing audit entries."""
+    """Recursively redact sensitive credential/secret keys and free-text patterns before writing audit entries."""
     if isinstance(obj, dict):
         redacted: dict[str, Any] = {}
         for k, v in obj.items():
@@ -49,8 +101,12 @@ def redact_audit_payload(obj: Any) -> Any:
             else:
                 redacted[str(k)] = redact_audit_payload(v)
         return redacted
-    if isinstance(obj, list):
+    if isinstance(obj, (list, tuple)):
         return [redact_audit_payload(item) for item in obj]
+    if isinstance(obj, BaseException):
+        return _redact_audit_text(f"{type(obj).__name__}: {obj}")
+    if isinstance(obj, str):
+        return _redact_audit_text(obj)
     return obj
 
 from langchain_core.runnables import RunnableConfig
@@ -153,6 +209,18 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                     ts REAL NOT NULL,
                     event_name TEXT NOT NULL,
                     payload_json TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS lg_task_registry (
+                    task_id TEXT PRIMARY KEY,
+                    request_hash TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    response_json TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
                 )
                 """
             )
@@ -265,28 +333,6 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                 )
                 conn.execute("COMMIT")
             except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
-
-    def append_audit_event(self, task_id: str, event: dict[str, Any]) -> dict[str, Any]:
-        """Persist a redacted ordered audit event that survives session deletion and process restarts."""
-        clean_event = redact_audit_payload(dict(event))
-        ts = float(clean_event.setdefault("ts", time.time()))
-        clean_event.setdefault("task_id", task_id)
-        event_name = str(clean_event.get("event", "unknown"))
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "INSERT INTO lg_audit_log(task_id, ts, event_name, payload_json) VALUES(?, ?, ?, ?)",
-                    (task_id, ts, event_name, json.dumps(clean_event, default=str)),
-                )
-                conn.execute("COMMIT")
-                return clean_event
-            except Exception:
                 try:
                     conn.execute("ROLLBACK")
                 except sqlite3.Error:
@@ -294,20 +340,6 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                 raise
             finally:
                 conn.close()
-
-    def get_audit_log(self, task_id: str) -> list[dict[str, Any]]:
-        """Return ordered persisted audit events for task_id across restarts."""
-        with self._lock:
-            conn = self._connect()
-            try:
-                rows = conn.execute(
-                    "SELECT payload_json FROM lg_audit_log WHERE task_id = ? ORDER BY seq ASC",
-                    (task_id,),
-                ).fetchall()
-                return [json.loads(r[0]) for r in rows]
-            finally:
-                conn.close()
-
         return {
             "configurable": {
                 "thread_id": thread_id,
@@ -343,46 +375,11 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                     )
                 conn.execute("COMMIT")
             except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
-
-    def append_audit_event(self, task_id: str, event: dict[str, Any]) -> dict[str, Any]:
-        """Persist a redacted ordered audit event that survives session deletion and process restarts."""
-        clean_event = redact_audit_payload(dict(event))
-        ts = float(clean_event.setdefault("ts", time.time()))
-        clean_event.setdefault("task_id", task_id)
-        event_name = str(clean_event.get("event", "unknown"))
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "INSERT INTO lg_audit_log(task_id, ts, event_name, payload_json) VALUES(?, ?, ?, ?)",
-                    (task_id, ts, event_name, json.dumps(clean_event, default=str)),
-                )
-                conn.execute("COMMIT")
-                return clean_event
-            except Exception:
                 try:
                     conn.execute("ROLLBACK")
                 except sqlite3.Error:
                     pass
                 raise
-            finally:
-                conn.close()
-
-    def get_audit_log(self, task_id: str) -> list[dict[str, Any]]:
-        """Return ordered persisted audit events for task_id across restarts."""
-        with self._lock:
-            conn = self._connect()
-            try:
-                rows = conn.execute(
-                    "SELECT payload_json FROM lg_audit_log WHERE task_id = ? ORDER BY seq ASC",
-                    (task_id,),
-                ).fetchall()
-                return [json.loads(r[0]) for r in rows]
             finally:
                 conn.close()
 
@@ -439,7 +436,13 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
         return iter(results)
 
     # Atomic cross-process approval session persistence with lease + fencing token
-    def save_session(self, task_id: str, payload: dict[str, Any], status: str = "PENDING_APPROVAL") -> None:
+    def save_session(
+        self,
+        task_id: str,
+        payload: dict[str, Any],
+        status: str = "PENDING_APPROVAL",
+        audit_event: dict[str, Any] | None = None,
+    ) -> None:
         with self._lock:
             conn = self._connect()
             try:
@@ -457,6 +460,11 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                     "ON CONFLICT(task_id) DO UPDATE SET status = excluded.status, lease_token = NULL, "
                     "lease_expires_at = NULL, session_json = excluded.session_json",
                     (task_id, status, json.dumps(payload)),
+                )
+                self._insert_audit_tx(
+                    conn,
+                    task_id,
+                    audit_event or {"event": "approval_session_saved", "status": status},
                 )
                 conn.execute("COMMIT")
             except Exception:
@@ -530,6 +538,7 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
         lease_token: str,
         target_or_args: dict[str, Any] | str | None = None,
         fencing_scope: str | None = None,
+        audit_event: dict[str, Any] | None = None,
     ) -> int | None:
         """Atomically allocate a monotonic resource fencing generation ONLY under an active valid lease."""
         now = time.time()
@@ -580,6 +589,11 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                     "UPDATE lg_approval_sessions SET fencing_generation = ? WHERE task_id = ? AND lease_token = ?",
                     (new_gen, task_id, lease_token),
                 )
+                ev = dict(audit_event or {"event": "fencing_generation_allocated"})
+                ev.setdefault("event", "fencing_generation_allocated")
+                ev["fencing_scope"] = eff_scope
+                ev["fencing_generation"] = new_gen
+                self._insert_audit_tx(conn, task_id, ev)
                 conn.execute("COMMIT")
                 return new_gen
             except Exception:
@@ -613,6 +627,7 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
         allocate_fencing: bool = True,
         approval_ttl_override_expires_at: float | None = None,
         require_approval_expiry: bool = False,
+        audit_event: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], str, int] | None:
         """Atomically claim PENDING_APPROVAL (or expired RESUMING) and allocate fencing ONLY for valid approvals."""
         self._validate_lease_seconds(lease_seconds)
@@ -676,30 +691,12 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                 if cur.rowcount == 0:
                     conn.execute("ROLLBACK")
                     return None
+                ev = dict(audit_event or {"event": "approval_lease_claimed"})
+                ev.setdefault("event", "approval_lease_claimed")
+                ev.setdefault("fencing_generation", new_gen)
+                self._insert_audit_tx(conn, task_id, ev)
                 conn.execute("COMMIT")
                 return sess_payload, lease_token, new_gen
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
-
-    def append_audit_event(self, task_id: str, event: dict[str, Any]) -> dict[str, Any]:
-        """Persist a redacted ordered audit event that survives session deletion and process restarts."""
-        clean_event = redact_audit_payload(dict(event))
-        ts = float(clean_event.setdefault("ts", time.time()))
-        clean_event.setdefault("task_id", task_id)
-        event_name = str(clean_event.get("event", "unknown"))
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "INSERT INTO lg_audit_log(task_id, ts, event_name, payload_json) VALUES(?, ?, ?, ?)",
-                    (task_id, ts, event_name, json.dumps(clean_event, default=str)),
-                )
-                conn.execute("COMMIT")
-                return clean_event
             except Exception:
                 try:
                     conn.execute("ROLLBACK")
@@ -709,24 +706,16 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
             finally:
                 conn.close()
 
-    def get_audit_log(self, task_id: str) -> list[dict[str, Any]]:
-        """Return ordered persisted audit events for task_id across restarts."""
-        with self._lock:
-            conn = self._connect()
-            try:
-                rows = conn.execute(
-                    "SELECT payload_json FROM lg_audit_log WHERE task_id = ? ORDER BY seq ASC",
-                    (task_id,),
-                ).fetchall()
-                return [json.loads(r[0]) for r in rows]
-            finally:
-                conn.close()
-
     def activate_kill_switch(
-        self, reason: str, actor: str = "operator", scope: str = "global"
+        self,
+        reason: str,
+        actor: str = "operator",
+        scope: str = "global",
+        audit_task_id: str | None = None,
     ) -> dict[str, Any]:
         """Persist an operator kill switch independently of any agent or policy."""
         now = time.time()
+        audit_tid = audit_task_id or (scope.split("task:", 1)[1] if scope.startswith("task:") else "__global__")
         with self._lock:
             conn = self._connect()
             try:
@@ -738,30 +727,19 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                     "actor = excluded.actor, activated_at = excluded.activated_at",
                     (scope, reason, actor, now),
                 )
-                conn.execute("COMMIT")
-                return {"scope": scope, "active": True, "reason": reason, "actor": actor, "activated_at": now}
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
-
-    def append_audit_event(self, task_id: str, event: dict[str, Any]) -> dict[str, Any]:
-        """Persist a redacted ordered audit event that survives session deletion and process restarts."""
-        clean_event = redact_audit_payload(dict(event))
-        ts = float(clean_event.setdefault("ts", time.time()))
-        clean_event.setdefault("task_id", task_id)
-        event_name = str(clean_event.get("event", "unknown"))
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "INSERT INTO lg_audit_log(task_id, ts, event_name, payload_json) VALUES(?, ?, ?, ?)",
-                    (task_id, ts, event_name, json.dumps(clean_event, default=str)),
+                self._insert_audit_tx(
+                    conn,
+                    audit_tid,
+                    {
+                        "event": "operator_kill_switch_activated",
+                        "ts": now,
+                        "scope": scope,
+                        "actor": actor,
+                        "reason": reason,
+                    },
                 )
                 conn.execute("COMMIT")
-                return clean_event
+                return {"scope": scope, "active": True, "reason": reason, "actor": actor, "activated_at": now}
             except Exception:
                 try:
                     conn.execute("ROLLBACK")
@@ -771,68 +749,31 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
             finally:
                 conn.close()
 
-    def get_audit_log(self, task_id: str) -> list[dict[str, Any]]:
-        """Return ordered persisted audit events for task_id across restarts."""
-        with self._lock:
-            conn = self._connect()
-            try:
-                rows = conn.execute(
-                    "SELECT payload_json FROM lg_audit_log WHERE task_id = ? ORDER BY seq ASC",
-                    (task_id,),
-                ).fetchall()
-                return [json.loads(r[0]) for r in rows]
-            finally:
-                conn.close()
-
-    def deactivate_kill_switch(self, scope: str = "global") -> None:
+    def deactivate_kill_switch(
+        self,
+        scope: str = "global",
+        actor: str = "operator",
+        audit_task_id: str | None = None,
+    ) -> None:
         """Clear an operator kill switch."""
+        audit_tid = audit_task_id or (scope.split("task:", 1)[1] if scope.startswith("task:") else "__global__")
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute("DELETE FROM lg_kill_switch WHERE scope = ?", (scope,))
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
-
-    def append_audit_event(self, task_id: str, event: dict[str, Any]) -> dict[str, Any]:
-        """Persist a redacted ordered audit event that survives session deletion and process restarts."""
-        clean_event = redact_audit_payload(dict(event))
-        ts = float(clean_event.setdefault("ts", time.time()))
-        clean_event.setdefault("task_id", task_id)
-        event_name = str(clean_event.get("event", "unknown"))
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "INSERT INTO lg_audit_log(task_id, ts, event_name, payload_json) VALUES(?, ?, ?, ?)",
-                    (task_id, ts, event_name, json.dumps(clean_event, default=str)),
+                self._insert_audit_tx(
+                    conn,
+                    audit_tid,
+                    {"event": "operator_kill_switch_deactivated", "scope": scope, "actor": actor},
                 )
                 conn.execute("COMMIT")
-                return clean_event
             except Exception:
                 try:
                     conn.execute("ROLLBACK")
                 except sqlite3.Error:
                     pass
                 raise
-            finally:
-                conn.close()
-
-    def get_audit_log(self, task_id: str) -> list[dict[str, Any]]:
-        """Return ordered persisted audit events for task_id across restarts."""
-        with self._lock:
-            conn = self._connect()
-            try:
-                rows = conn.execute(
-                    "SELECT payload_json FROM lg_audit_log WHERE task_id = ? ORDER BY seq ASC",
-                    (task_id,),
-                ).fetchall()
-                return [json.loads(r[0]) for r in rows]
             finally:
                 conn.close()
 
@@ -931,28 +872,6 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                 conn.execute("COMMIT")
                 return changed
             except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
-
-    def append_audit_event(self, task_id: str, event: dict[str, Any]) -> dict[str, Any]:
-        """Persist a redacted ordered audit event that survives session deletion and process restarts."""
-        clean_event = redact_audit_payload(dict(event))
-        ts = float(clean_event.setdefault("ts", time.time()))
-        clean_event.setdefault("task_id", task_id)
-        event_name = str(clean_event.get("event", "unknown"))
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "INSERT INTO lg_audit_log(task_id, ts, event_name, payload_json) VALUES(?, ?, ?, ?)",
-                    (task_id, ts, event_name, json.dumps(clean_event, default=str)),
-                )
-                conn.execute("COMMIT")
-                return clean_event
-            except Exception:
                 try:
                     conn.execute("ROLLBACK")
                 except sqlite3.Error:
@@ -961,20 +880,12 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
             finally:
                 conn.close()
 
-    def get_audit_log(self, task_id: str) -> list[dict[str, Any]]:
-        """Return ordered persisted audit events for task_id across restarts."""
-        with self._lock:
-            conn = self._connect()
-            try:
-                rows = conn.execute(
-                    "SELECT payload_json FROM lg_audit_log WHERE task_id = ? ORDER BY seq ASC",
-                    (task_id,),
-                ).fetchall()
-                return [json.loads(r[0]) for r in rows]
-            finally:
-                conn.close()
-
-    def release_session_claim(self, task_id: str, lease_token: str | None = None) -> bool:
+    def release_session_claim(
+        self,
+        task_id: str,
+        lease_token: str | None = None,
+        audit_event: dict[str, Any] | None = None,
+    ) -> bool:
         """Restore PENDING_APPROVAL only if the caller holds the active fencing lease_token."""
         with self._lock:
             conn = self._connect()
@@ -993,49 +904,20 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                         (task_id,),
                     )
                 changed = cur.rowcount > 0
+                if changed:
+                    self._insert_audit_tx(
+                        conn,
+                        task_id,
+                        audit_event or {"event": "approval_lease_released"},
+                    )
                 conn.execute("COMMIT")
                 return changed
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            finally:
-                conn.close()
-
-    def append_audit_event(self, task_id: str, event: dict[str, Any]) -> dict[str, Any]:
-        """Persist a redacted ordered audit event that survives session deletion and process restarts."""
-        clean_event = redact_audit_payload(dict(event))
-        ts = float(clean_event.setdefault("ts", time.time()))
-        clean_event.setdefault("task_id", task_id)
-        event_name = str(clean_event.get("event", "unknown"))
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "INSERT INTO lg_audit_log(task_id, ts, event_name, payload_json) VALUES(?, ?, ?, ?)",
-                    (task_id, ts, event_name, json.dumps(clean_event, default=str)),
-                )
-                conn.execute("COMMIT")
-                return clean_event
             except Exception:
                 try:
                     conn.execute("ROLLBACK")
                 except sqlite3.Error:
                     pass
                 raise
-            finally:
-                conn.close()
-
-    def get_audit_log(self, task_id: str) -> list[dict[str, Any]]:
-        """Return ordered persisted audit events for task_id across restarts."""
-        with self._lock:
-            conn = self._connect()
-            try:
-                rows = conn.execute(
-                    "SELECT payload_json FROM lg_audit_log WHERE task_id = ? ORDER BY seq ASC",
-                    (task_id,),
-                ).fetchall()
-                return [json.loads(r[0]) for r in rows]
             finally:
                 conn.close()
 
@@ -1051,7 +933,12 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
             finally:
                 conn.close()
 
-    def delete_session(self, task_id: str, lease_token: str | None = None) -> bool:
+    def delete_session(
+        self,
+        task_id: str,
+        lease_token: str | None = None,
+        audit_event: dict[str, Any] | None = None,
+    ) -> bool:
         with self._lock:
             conn = self._connect()
             try:
@@ -1064,28 +951,43 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                 else:
                     cur = conn.execute("DELETE FROM lg_approval_sessions WHERE task_id = ?", (task_id,))
                 changed = cur.rowcount > 0
+                if changed:
+                    self._insert_audit_tx(
+                        conn,
+                        task_id,
+                        audit_event or {"event": "approval_session_deleted"},
+                    )
                 conn.execute("COMMIT")
                 return changed
             except Exception:
-                conn.execute("ROLLBACK")
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
                 raise
             finally:
                 conn.close()
 
-    def append_audit_event(self, task_id: str, event: dict[str, Any]) -> dict[str, Any]:
-        """Persist a redacted ordered audit event that survives session deletion and process restarts."""
+    @staticmethod
+    def _insert_audit_tx(conn: sqlite3.Connection, task_id: str, event: dict[str, Any]) -> dict[str, Any]:
+        """Insert a redacted audit record inside an open caller transaction."""
         clean_event = redact_audit_payload(dict(event))
         ts = float(clean_event.setdefault("ts", time.time()))
         clean_event.setdefault("task_id", task_id)
         event_name = str(clean_event.get("event", "unknown"))
+        conn.execute(
+            "INSERT INTO lg_audit_log(task_id, ts, event_name, payload_json) VALUES(?, ?, ?, ?)",
+            (task_id, ts, event_name, json.dumps(clean_event, default=str)),
+        )
+        return clean_event
+
+    def append_audit_event(self, task_id: str, event: dict[str, Any]) -> dict[str, Any]:
+        """Persist a redacted ordered audit event that survives session deletion and process restarts."""
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "INSERT INTO lg_audit_log(task_id, ts, event_name, payload_json) VALUES(?, ?, ?, ?)",
-                    (task_id, ts, event_name, json.dumps(clean_event, default=str)),
-                )
+                clean_event = self._insert_audit_tx(conn, task_id, event)
                 conn.execute("COMMIT")
                 return clean_event
             except Exception:
@@ -1107,5 +1009,116 @@ class SQLiteCheckpointSaver(BaseCheckpointSaver):
                     (task_id,),
                 ).fetchall()
                 return [json.loads(r[0]) for r in rows]
+            finally:
+                conn.close()
+
+    def begin_task_submission(
+        self, task_id: str, request_hash: str
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Atomically register a task submission or detect duplicate/conflicting task_id."""
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT request_hash, status, response_json FROM lg_task_registry WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                if row is not None:
+                    existing_hash, existing_status, resp_json = row
+                    if existing_status == "IN_PROGRESS":
+                        conn.execute("ROLLBACK")
+                        return "IN_PROGRESS", None
+                    if existing_hash != request_hash:
+                        conn.execute("ROLLBACK")
+                        return "CONFLICT_MISMATCH", None
+                    cached = json.loads(resp_json) if resp_json else None
+                    conn.execute("ROLLBACK")
+                    return existing_status, cached
+                sess = conn.execute(
+                    "SELECT status FROM lg_approval_sessions WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                if sess is not None:
+                    conn.execute("ROLLBACK")
+                    return "CONFLICT_ACTIVE", None
+                conn.execute(
+                    "INSERT INTO lg_task_registry(task_id, request_hash, status, response_json, created_at, updated_at) "
+                    "VALUES(?, ?, 'IN_PROGRESS', NULL, ?, ?)",
+                    (task_id, request_hash, now, now),
+                )
+                conn.execute("COMMIT")
+                return "ACQUIRED", None
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+    def complete_task_submission(
+        self,
+        task_id: str,
+        status: str,
+        response_payload: dict[str, Any],
+        *,
+        only_if_exists: bool = False,
+    ) -> None:
+        """Persist completion state and idempotent cached response for a submitted task."""
+        now = time.time()
+        serialized = json.dumps(redact_audit_payload(response_payload), default=str)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                if only_if_exists:
+                    conn.execute(
+                        "UPDATE lg_task_registry SET status = ?, response_json = ?, updated_at = ? WHERE task_id = ?",
+                        (status, serialized, now, task_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE lg_task_registry SET status = ?, response_json = ?, updated_at = ? WHERE task_id = ?",
+                        (status, serialized, now, task_id),
+                    )
+                conn.execute("COMMIT")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+    def fail_task_submission(self, task_id: str) -> None:
+        """Clear an IN_PROGRESS task registry row after a pre-completion validation/runtime failure."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "DELETE FROM lg_task_registry WHERE task_id = ? AND status = 'IN_PROGRESS'",
+                    (task_id,),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+    def flush_wal(self) -> None:
+        """Checkpoint SQLite WAL frames cleanly before graceful shutdown."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             finally:
                 conn.close()

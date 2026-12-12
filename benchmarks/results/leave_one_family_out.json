@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-11T13:14:02.021620+00:00",
-  "git_commit": "4c14ba217bfab5a9d1d2bc658d899b41fb407612",
+  "generated_at": "2026-12-11T18:38:39.341443+00:00",
+  "git_commit": "5332d41d303b2287d9b1be8e3bc4047ccfc8c82d",
   "command": "python -m training.evaluate_generalization",
   "artifacts_sha256": {
     "model_v1": "ff4f729bef16c806",
@@ -28,9 +28,11 @@
     "full": {
       "seeds": [
         42,
-        101
+        101,
+        202
       ],
       "scores": [
+        1.0,
         1.0,
         1.0
       ],
@@ -40,9 +42,11 @@
     "numeric_only": {
       "seeds": [
         42,
-        101
+        101,
+        202
       ],
       "scores": [
+        0.9273,
         0.9273,
         0.9273
       ],
@@ -52,15 +56,87 @@
     "domain_agnostic_balanced": {
       "seeds": [
         42,
-        101
+        101,
+        202
       ],
       "scores": [
+        0.9273,
         0.9273,
         0.9273
       ],
       "mean": 0.9273,
       "std": 0.0
     }
+  },
+  "multi_seed_lofo_summary": {
+    "full": {
+      "seeds": [
+        42,
+        101,
+        202
+      ],
+      "macro_acc_scores": [
+        0.2142,
+        0.2142,
+        0.2142
+      ],
+      "macro_acc_mean": 0.2142,
+      "macro_acc_std": 0.0,
+      "mean_ece_scores": [
+        0.6841,
+        0.6841,
+        0.6841
+      ],
+      "mean_ece": 0.6841,
+      "mean_ece_std": 0.0
+    },
+    "numeric_only": {
+      "seeds": [
+        42,
+        101,
+        202
+      ],
+      "macro_acc_scores": [
+        0.3968,
+        0.3968,
+        0.3968
+      ],
+      "macro_acc_mean": 0.3968,
+      "macro_acc_std": 0.0,
+      "mean_ece_scores": [
+        0.5952,
+        0.5952,
+        0.5952
+      ],
+      "mean_ece": 0.5952,
+      "mean_ece_std": 0.0
+    },
+    "domain_agnostic_balanced": {
+      "seeds": [
+        42,
+        101,
+        202
+      ],
+      "macro_acc_scores": [
+        0.375,
+        0.375,
+        0.375
+      ],
+      "macro_acc_mean": 0.375,
+      "macro_acc_std": 0.0,
+      "mean_ece_scores": [
+        0.6107,
+        0.6107,
+        0.6107
+      ],
+      "mean_ece": 0.6107,
+      "mean_ece_std": 0.0
+    }
+  },
+  "ood_deployment_policy": {
+    "learned_policy_default_for_ood": false,
+    "recommended_ood_baseline": "rule_based",
+    "rationale": "OOD LOFO accuracy remains below RuleBasedPolicy with high OOD ECE; keep learned policy opt-in and guarded by PolicyValidator + SafetyController."
   },
   "per_family": {
     "delayed_recovery_retry": {
