@@ -413,18 +413,22 @@ def test_resource_scoped_fencing_rejects_stale_task_a_across_different_task_ids(
     assert gen_b == 2
 
     # Concurrent delayed arrival: Task B (gen 2) commits first, delayed Task A (gen 1) is rejected
+    import threading
+
+    b_committed = threading.Event()
+
     def run_b() -> dict[str, Any]:
-        return ledger.execute(
+        res = ledger.execute(
             "execute_sensitive_action",
             {"target_id": "acc_shared", "op": "b"},
             idempotency_key="idem_b",
             fencing_token=gen_b,
         )
+        b_committed.set()
+        return res
 
     def run_a_delayed() -> dict[str, Any]:
-        import time
-
-        time.sleep(0.05)
+        assert b_committed.wait(timeout=10.0)
         return ledger.execute(
             "execute_sensitive_action",
             {"target_id": "acc_shared", "op": "a"},
