@@ -435,9 +435,13 @@ def test_stale_worker_blocked_at_execution_boundary_after_lease_expiry(tmp_path:
     exec_calls: list[str] = []
 
     class _SlowResumeAgent:
-        def __init__(self, delay_on_human: float = 0.0, entered_event: Any = None) -> None:
-            self.delay_on_human = delay_on_human
+        def __init__(
+            self,
+            entered_event: Any = None,
+            release_event: Any = None,
+        ) -> None:
             self.entered_event = entered_event
+            self.release_event = release_event
 
         def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
             return "execute_sensitive_action", {"target_id": "acc_stale"}
@@ -450,8 +454,8 @@ def test_stale_worker_blocked_at_execution_boundary_after_lease_expiry(tmp_path:
         ) -> None:
             if action == "ASK_HUMAN" and self.entered_event is not None:
                 self.entered_event.set()
-            if action == "ASK_HUMAN" and self.delay_on_human > 0:
-                time.sleep(self.delay_on_human)
+            if action == "ASK_HUMAN" and self.release_event is not None:
+                assert self.release_event.wait(timeout=15.0)
 
     def executor(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         exec_calls.append(tool_name)
@@ -485,6 +489,7 @@ def test_stale_worker_blocked_at_execution_boundary_after_lease_expiry(tmp_path:
     from concurrent.futures import Future
 
     worker_a_entered = threading.Event()
+    worker_b_done = threading.Event()
     worker_a = LoopGuardLangGraphRunner(
         policy=RuleBasedPolicy(),
         approved_tools={"execute_sensitive_action"},
@@ -497,12 +502,22 @@ def test_stale_worker_blocked_at_execution_boundary_after_lease_expiry(tmp_path:
             worker_a.resume,
             "stale_task_1",
             approved=True,
-            agent=_SlowResumeAgent(delay_on_human=0.35, entered_event=worker_a_entered),
+            agent=_SlowResumeAgent(entered_event=worker_a_entered, release_event=worker_b_done),
             tool_executor=executor,
             lease_seconds=0.05,
         )
         assert worker_a_entered.wait(timeout=5.0)
-        time.sleep(0.08)
+        # Wait until the persisted lease expiration timestamp has strictly passed
+        exp_deadline = time.time() + 5.0
+        while time.time() < exp_deadline:
+            with sqlite3.connect(db_file) as _c:
+                _row = _c.execute(
+                    "SELECT lease_expires_at FROM lg_approval_sessions WHERE task_id = ?",
+                    ("stale_task_1",),
+                ).fetchone()
+            if _row and _row[0] is not None and time.time() > float(_row[0]) + 0.01:
+                break
+            time.sleep(0.01)
         worker_b = LoopGuardLangGraphRunner(
             policy=RuleBasedPolicy(),
             approved_tools={"execute_sensitive_action"},
@@ -512,10 +527,11 @@ def test_stale_worker_blocked_at_execution_boundary_after_lease_expiry(tmp_path:
         res_b = worker_b.resume(
             "stale_task_1",
             approved=True,
-            agent=_SlowResumeAgent(delay_on_human=0.0),
+            agent=_SlowResumeAgent(),
             tool_executor=executor,
             lease_seconds=10.0,
         )
+        worker_b_done.set()
         res_a = fut_a.result()
 
     assert res_a.trajectory.termination_reason == "blocked_stale_lease"
@@ -529,7 +545,10 @@ def test_long_running_resume_renews_lease_and_prevents_takeover(tmp_path: Path) 
 
     db_file = str(tmp_path / "long_renew.db")
     exec_calls: list[str] = []
-    exec_started = threading.Event()
+    step_2_entered = threading.Event()
+    step_3_entered = threading.Event()
+    comp_done_1 = threading.Event()
+    comp_done_2 = threading.Event()
 
     class _MultiStepAgent:
         def __init__(self) -> None:
@@ -553,8 +572,13 @@ def test_long_running_resume_renews_lease_and_prevents_takeover(tmp_path: Path) 
 
     def executor(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         exec_calls.append(tool_name)
-        exec_started.set()
-        time.sleep(0.40)
+        step_num = len(exec_calls)
+        if step_num == 2:
+            step_2_entered.set()
+            assert comp_done_1.wait(timeout=10.0)
+        elif step_num == 3:
+            step_3_entered.set()
+            assert comp_done_2.wait(timeout=10.0)
         if tool_name == "execute_sensitive_action":
             return {
                 "observation": {"ok": True},
@@ -588,28 +612,43 @@ def test_long_running_resume_renews_lease_and_prevents_takeover(tmp_path: Path) 
     )
     assert paused.approval_status == "PENDING_APPROVAL"
 
+    renewals = [0]
+    assert isinstance(runner._checkpointer, SQLiteCheckpointSaver)
+    orig_renew = runner._checkpointer.renew_lease
+
+    def _spy_renew(*args: Any, **kwargs: Any) -> bool:
+        ok = orig_renew(*args, **kwargs)
+        if ok:
+            renewals[0] += 1
+        return ok
+
+    runner._checkpointer.renew_lease = _spy_renew  # type: ignore[method-assign]
+
     competitor_claims: list[Any] = []
 
     def _compete() -> None:
-        assert exec_started.wait(timeout=5.0)
         saver = SQLiteCheckpointSaver(db_file)
-        for delay in (0.45, 0.45):
-            time.sleep(delay)
-            competitor_claims.append(saver.claim_session_for_resume("long_renew_1", lease_seconds=5.0))
+        assert step_2_entered.wait(timeout=10.0)
+        competitor_claims.append(saver.claim_session_for_resume("long_renew_1", lease_seconds=5.0))
+        comp_done_1.set()
+        assert step_3_entered.wait(timeout=10.0)
+        competitor_claims.append(saver.claim_session_for_resume("long_renew_1", lease_seconds=5.0))
+        comp_done_2.set()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         comp_fut = pool.submit(_compete)
         res = runner.resume(
             "long_renew_1",
             approved=True,
-            lease_seconds=0.90,
+            lease_seconds=1.50,
         )
         comp_fut.result()
 
     assert res.trajectory.completed is True
     assert res.approval_status == "APPROVED"
     assert exec_calls == ["execute_sensitive_action", "query_records", "query_records"]
-    assert all(claim is None for claim in competitor_claims)
+    assert renewals[0] >= 4
+    assert len(competitor_claims) == 2 and all(claim is None for claim in competitor_claims)
 
 
 def test_single_long_executor_call_heartbeats_lease_and_blocks_takeover(tmp_path: Path) -> None:
@@ -617,7 +656,11 @@ def test_single_long_executor_call_heartbeats_lease_and_blocks_takeover(tmp_path
 
     db_file = str(tmp_path / "single_long_exec.db")
     exec_calls: list[str] = []
-    exec_started = threading.Event()
+    exec_active = threading.Event()
+    exec_finished = threading.Event()
+    hb_1_ev = threading.Event()
+    hb_2_ev = threading.Event()
+    comp_done_2 = threading.Event()
 
     class _SingleStepAgent:
         def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -633,8 +676,11 @@ def test_single_long_executor_call_heartbeats_lease_and_blocks_takeover(tmp_path
 
     def slow_executor(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         exec_calls.append(tool_name)
-        exec_started.set()
-        time.sleep(1.15)
+        exec_active.set()
+        try:
+            assert comp_done_2.wait(timeout=10.0)
+        finally:
+            exec_finished.set()
         return {
             "observation": {"done": True},
             "progress_delta": 1.0,
@@ -661,14 +707,31 @@ def test_single_long_executor_call_heartbeats_lease_and_blocks_takeover(tmp_path
     assert paused.approval_status == "PENDING_APPROVAL"
     assert len(exec_calls) == 0
 
+    hb_renewals = [0]
+    assert isinstance(runner._checkpointer, SQLiteCheckpointSaver)
+    orig_renew = runner._checkpointer.renew_lease
+
+    def _spy_renew(*args: Any, **kwargs: Any) -> bool:
+        ok = orig_renew(*args, **kwargs)
+        if ok and exec_active.is_set() and not exec_finished.is_set():
+            hb_renewals[0] += 1
+            if hb_renewals[0] >= 1:
+                hb_1_ev.set()
+            if hb_renewals[0] >= 2:
+                hb_2_ev.set()
+        return ok
+
+    runner._checkpointer.renew_lease = _spy_renew  # type: ignore[method-assign]
+
     competitor_claims: list[Any] = []
 
     def _compete() -> None:
-        assert exec_started.wait(timeout=5.0)
         saver = SQLiteCheckpointSaver(db_file)
-        for delay in (0.45, 0.45):
-            time.sleep(delay)
-            competitor_claims.append(saver.claim_session_for_resume("single_long_1", lease_seconds=5.0))
+        assert hb_1_ev.wait(timeout=10.0)
+        competitor_claims.append(saver.claim_session_for_resume("single_long_1", lease_seconds=5.0))
+        assert hb_2_ev.wait(timeout=10.0)
+        competitor_claims.append(saver.claim_session_for_resume("single_long_1", lease_seconds=5.0))
+        comp_done_2.set()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         comp_fut = pool.submit(_compete)
@@ -682,7 +745,8 @@ def test_single_long_executor_call_heartbeats_lease_and_blocks_takeover(tmp_path
     assert res.trajectory.completed is True
     assert res.approval_status == "APPROVED"
     assert exec_calls == ["execute_sensitive_action"]
-    assert all(claim is None for claim in competitor_claims)
+    assert hb_renewals[0] >= 2
+    assert len(competitor_claims) == 2 and all(claim is None for claim in competitor_claims)
 
 
 def test_downstream_fencing_token_and_idempotency_reject_stale_worker(tmp_path: Path) -> None:
@@ -731,9 +795,13 @@ def test_downstream_fencing_token_and_idempotency_reject_stale_worker(tmp_path: 
         }
 
     class _SlowHumanAgent:
-        def __init__(self, delay_on_human: float = 0.0, entered_event: Any = None) -> None:
-            self.delay_on_human = delay_on_human
+        def __init__(
+            self,
+            entered_event: Any = None,
+            release_event: Any = None,
+        ) -> None:
             self.entered_event = entered_event
+            self.release_event = release_event
 
         def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
             return "execute_sensitive_action", {"target_id": "acc_fence"}
@@ -746,8 +814,8 @@ def test_downstream_fencing_token_and_idempotency_reject_stale_worker(tmp_path: 
         ) -> None:
             if action == "ASK_HUMAN" and self.entered_event is not None:
                 self.entered_event.set()
-            if action == "ASK_HUMAN" and self.delay_on_human > 0:
-                time.sleep(self.delay_on_human)
+            if action == "ASK_HUMAN" and self.release_event is not None:
+                assert self.release_event.wait(timeout=15.0)
 
     runner_origin = LoopGuardLangGraphRunner(
         policy=RuleBasedPolicy(),
@@ -771,6 +839,7 @@ def test_downstream_fencing_token_and_idempotency_reject_stale_worker(tmp_path: 
     from concurrent.futures import Future
 
     worker_a_entered = threading.Event()
+    worker_b_done = threading.Event()
     worker_a = LoopGuardLangGraphRunner(
         policy=RuleBasedPolicy(),
         approved_tools={"execute_sensitive_action"},
@@ -782,12 +851,21 @@ def test_downstream_fencing_token_and_idempotency_reject_stale_worker(tmp_path: 
             worker_a.resume,
             "fence_task_1",
             approved=True,
-            agent=_SlowHumanAgent(delay_on_human=0.35, entered_event=worker_a_entered),
+            agent=_SlowHumanAgent(entered_event=worker_a_entered, release_event=worker_b_done),
             tool_executor=fenced_executor,
             lease_seconds=0.05,
         )
         assert worker_a_entered.wait(timeout=5.0)
-        time.sleep(0.08)
+        exp_deadline = time.time() + 5.0
+        while time.time() < exp_deadline:
+            with sqlite3.connect(db_file) as _c:
+                _row = _c.execute(
+                    "SELECT lease_expires_at FROM lg_approval_sessions WHERE task_id = ?",
+                    ("fence_task_1",),
+                ).fetchone()
+            if _row and _row[0] is not None and time.time() > float(_row[0]) + 0.01:
+                break
+            time.sleep(0.01)
         worker_b = LoopGuardLangGraphRunner(
             policy=RuleBasedPolicy(),
             approved_tools={"execute_sensitive_action"},
@@ -797,10 +875,11 @@ def test_downstream_fencing_token_and_idempotency_reject_stale_worker(tmp_path: 
         res_b = worker_b.resume(
             "fence_task_1",
             approved=True,
-            agent=_SlowHumanAgent(delay_on_human=0.0),
+            agent=_SlowHumanAgent(),
             tool_executor=fenced_executor,
             lease_seconds=5.0,
         )
+        worker_b_done.set()
         res_a = fut_a.result()
 
     assert res_a.trajectory.termination_reason == "blocked_stale_lease"
@@ -824,6 +903,11 @@ def test_positional_only_executor_args_and_heartbeat_shutdown_under_contention(t
 
     db_file = str(tmp_path / "pos_only_and_contention.db")
     calls: list[tuple[str, str | None]] = []
+    in_exec = threading.Event()
+    exec_done = threading.Event()
+    hb_attempt_ev = threading.Event()
+    hb_renewed_ev = threading.Event()
+    hb_succeeded = [0]
 
     class _Agent:
         def next_call(self, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -838,14 +922,20 @@ def test_positional_only_executor_args_and_heartbeat_shutdown_under_contention(t
             pass
 
     def pos_only_executor(tool_name: str, args: dict[str, Any], fencing_token: Any = None, /) -> dict[str, Any]:
-        # Hold a brief SQLite write lock from another connection to test heartbeat shutdown under contention
-        conn = sqlite3.connect(db_file, timeout=15.0)
+        # Hold a SQLite write lock until the heartbeat actually blocks on contention, then release cleanly
+        in_exec.set()
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            time.sleep(0.45)
-            conn.execute("COMMIT")
+            conn = sqlite3.connect(db_file, timeout=15.0)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                assert hb_attempt_ev.wait(timeout=5.0)
+                time.sleep(0.05)
+                conn.execute("COMMIT")
+            finally:
+                conn.close()
+            assert hb_renewed_ev.wait(timeout=5.0)
         finally:
-            conn.close()
+            exec_done.set()
         calls.append((tool_name, fencing_token))
         return {
             "observation": {"done": True},
@@ -872,8 +962,24 @@ def test_positional_only_executor_args_and_heartbeat_shutdown_under_contention(t
     )
     assert paused.approval_status == "PENDING_APPROVAL"
 
+    assert isinstance(runner._checkpointer, SQLiteCheckpointSaver)
+    orig_renew = runner._checkpointer.renew_lease
+
+    def _spy_renew(*args: Any, **kwargs: Any) -> bool:
+        during_exec = in_exec.is_set() and not exec_done.is_set()
+        if during_exec:
+            hb_attempt_ev.set()
+        ok = orig_renew(*args, **kwargs)
+        if during_exec and ok:
+            hb_succeeded[0] += 1
+            hb_renewed_ev.set()
+        return ok
+
+    runner._checkpointer.renew_lease = _spy_renew  # type: ignore[method-assign]
+
     res = runner.resume("pos_task_1", approved=True, lease_seconds=1.2)
     assert res.trajectory.completed is True
+    assert hb_succeeded[0] >= 1
     assert calls == [("execute_sensitive_action", None)]
     assert not any(t.name == "loopguard-lease-pos_task_1" and t.is_alive() for t in threading.enumerate())
 
@@ -910,11 +1016,14 @@ def test_concurrent_delayed_worker_a_rejected_at_downstream_boundary(tmp_path: P
     _, _, gen_b = claim_b
     assert gen_b == 2
 
+    b_committed = threading.Event()
+
     def run_b() -> None:
         results["b"] = downstream_commit("B", gen_b)
+        b_committed.set()
 
     def run_a_delayed() -> None:
-        time.sleep(0.05)
+        assert b_committed.wait(timeout=10.0)
         results["a"] = downstream_commit("A", gen_a)
 
     with ThreadPoolExecutor(max_workers=2) as pool:

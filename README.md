@@ -194,7 +194,7 @@ Evaluated inside the scenario-agnostic LangGraph runtime with **bounded 2-step r
   - Protected `/api/v1/*` routes (`app/main.py`) enforce `X-Operator-Id` / `X-Operator-Token`, idempotent/conflicting `task_id` detection (`409` on parameter mismatch or active execution), separate liveness (`/health`, `/api/v1/health/live`) and readiness (`/api/v1/health/ready`, `503` when credentials, model, local DB, or remote billing HTTP health fail), graceful lifespan WAL flush, and `LOOPGUARD_DISABLE_LEGACY_DEMO=1` isolation.
   - `production_mode=True` fails closed unless `strict_tool_authorization=True`, non-empty `approved_tools`, `require_tool_arg_schemas=True` with schemas for every approved tool, `use_human_interrupt=True`, `durable_db_path`, `authorized_operators`, `operator_token_verifier`, and finite positive `approval_ttl_seconds` are configured; `IN_DOUBT` uncertain-outcome protection, resource-scoped monotonic `fencing_generation`, keyed HMAC-SHA256 approval integrity, and operator kill switches halt execution fail closed.
 
-See [`BENCHMARK.md`](BENCHMARK.md), [`EXPERIMENTS.md`](EXPERIMENTS.md), [`SECURITY.md`](SECURITY.md), [`SECURITY_TEST_MATRIX.md`](SECURITY_TEST_MATRIX.md), [`EXECUTOR_CONTRACT.md`](EXECUTOR_CONTRACT.md), [`ISSUE_REGISTER.md`](ISSUE_REGISTER.md), and [`LIMITATIONS.md`](LIMITATIONS.md) for full contracts, test traceability, and limits.
+See [`BENCHMARK.md`](BENCHMARK.md), [`EXPERIMENTS.md`](EXPERIMENTS.md), [`SECURITY.md`](SECURITY.md), [`SECURITY_TEST_MATRIX.md`](SECURITY_TEST_MATRIX.md), [`EXECUTOR_CONTRACT.md`](EXECUTOR_CONTRACT.md), [`DEPLOYMENT_VALIDATION.md`](DEPLOYMENT_VALIDATION.md), [`ISSUE_REGISTER.md`](ISSUE_REGISTER.md), and [`LIMITATIONS.md`](LIMITATIONS.md) for full contracts, deployment evidence, test traceability, and limits.
 
 ---
 
@@ -206,6 +206,7 @@ LoopGuard/
 ├── ARCHITECTURE.md
 ├── BENCHMARK.md
 ├── DATASET.md
+├── DEPLOYMENT_VALIDATION.md       # Host Docker Compose build, isolation & persistence evidence
 ├── EXECUTOR_CONTRACT.md
 ├── EXPERIMENTS.md
 ├── ISSUE_REGISTER.md

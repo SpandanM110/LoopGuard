@@ -118,13 +118,22 @@ def _mp_worker_a_stalled_downstream(args: tuple[str, str, str, Any, Any]) -> dic
 
 
 def _mp_worker_b_takeover_downstream(args: tuple[str, str, str, Any, Any]) -> dict[str, Any]:
-    """Worker B waits until A started, waits past A's short lease expiry, reclaims gen 2, commits, and signals A."""
+    """Worker B waits until A starts & A's persisted lease expires, reclaims gen 2, commits downstream, and signals A."""
     rt_db, bill_db, task_id, started_ev, b_committed_ev = args
-    if not started_ev.wait(timeout=15.0):
-        return {"claimed": False}
-    time.sleep(0.25)
     saver = SQLiteCheckpointSaver(rt_db)
     svc = IndependentBillingService(bill_db)
+    if not started_ev.wait(timeout=15.0):
+        return {"claimed": False}
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        with sqlite3.connect(rt_db, timeout=15.0) as conn:
+            row = conn.execute(
+                "SELECT lease_expires_at FROM lg_approval_sessions WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+        if row and row[0] is not None and time.time() > float(row[0]) + 0.01:
+            break
+        time.sleep(0.01)
     claimed = saver.claim_session_for_resume(task_id, lease_seconds=30.0, allocate_fencing=False)
     if claimed is None:
         return {"claimed": False}
