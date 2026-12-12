@@ -1,7 +1,7 @@
 # LoopGuard — Host Docker Compose Deployment Validation Record
 
 **Validation Date:** December 12, 2026  
-**Code / Image Baseline:** Container image built after [`8226317`](https://github.com/SpandanM110/LoopGuard/commit/8226317feaeaa8d946214b7e3f56472936ed6f79) + [`.dockerignore`](.dockerignore) (unchanged Dockerfile/Compose topology through [`3121a45`](https://github.com/SpandanM110/LoopGuard/commit/3121a459000d3c652e687847b1ba86a5471aeea2)); live probes re-verified on December 12, 2026.  
+**Code / Image Baseline:** Container image built after [`8226317`](https://github.com/SpandanM110/LoopGuard/commit/8226317feaeaa8d946214b7e3f56472936ed6f79) + [`.dockerignore`](.dockerignore) (unchanged Dockerfile/Compose topology through [`0f48b6d`](https://github.com/SpandanM110/LoopGuard/commit/0f48b6dc17c5bda1ce75568de01c2fa72deffc37)); live probes re-verified on December 12, 2026.  
 **Secret Hygiene:** Local `.env` values, HMAC keys, operator bearer tokens, and `LOOPGUARD_BILLING_SERVICE_TOKEN` values are omitted from this report and excluded from container images via [`.dockerignore`](.dockerignore).
 
 ---
