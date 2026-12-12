@@ -20,9 +20,10 @@ Evaluated across **40 unseen seeds × 12 scenario families = 480 tasks per confi
    - Rule-Based: `50.00%` TCR `[35.20%, 64.80%]` (`100` wasted, `0` FIR)
    - Rule-Imitation: `25.00%` TCR `[14.19%, 40.19%]` (`200` wasted, `0` FIR)
    - Counterfactual Outcome-Supervised: `50.00%` TCR `[35.20%, 64.80%]` (`170` wasted, `0` FIR)
-2. **Leave-Two-Families-Out Cross-Family Split ([`benchmarks/results/leave_family_out.json`](benchmarks/results/leave_family_out.json)):**
+2. **Leave-Two-Families-Out Cross-Family Split ([`benchmarks/results/leave_family_out.json`](benchmarks/results/leave_family_out.json)) & 12-Family LOFO Calibration ([`benchmarks/results/leave_one_family_out.json`](benchmarks/results/leave_one_family_out.json)):**
    - Trained on 10 families (`1,423` examples), tested on 2 completely held-out families (`delayed_recovery_retry`, `polling_changing_state`, `82` examples): **`0.00%` cross-family accuracy** (`0/82`).
-   - *Interpretation:* Seed-level held-out evaluation reaches `100%` within the 12 known families, but **cross-family generalization to entirely unseen failure patterns remains an open challenge**, so `RuleBasedPolicy` remains recommended as the default for out-of-distribution deployments.
+   - Across 12 Leave-One-Family-Out splits (3 seeds: `42, 101, 202`), full-model macro LOFO accuracy is **`21.42%`** with out-of-distribution **`ECE = 0.6841`** (`numeric_only`: `39.68%` LOFO, `ECE = 0.5952`; `domain_agnostic_balanced`: `37.50%` LOFO, `ECE = 0.6107`).
+   - *Interpretation & Scope Limit:* Seed-level held-out evaluation reaches `100%` within the 12 synthetic simulator families, but **synthetic simulator performance does not establish universal recovery or production reliability across unseen tools**. Deterministic `PolicyValidator`/`SafetyController` guardrails are mandatory, and `RuleBasedPolicy` remains recommended as the default for out-of-distribution deployments.
 
 ## Ablation Studies (509 Counterfactual Held-Out Examples)
 
@@ -35,7 +36,7 @@ Evaluated across **40 unseen seeds × 12 scenario families = 480 tasks per confi
 ## Reproducibility
 
 - **Command:** `python -m loopguard.evaluation.ablation --cases-per-family 40 --start-seed 100`
-- **Raw Artifacts:** [`benchmarks/results/p2_400_benchmark.json`](benchmarks/results/p2_400_benchmark.json), [`benchmarks/results/p2_ablations.json`](benchmarks/results/p2_ablations.json), [`benchmarks/results/unseen_generalization.json`](benchmarks/results/unseen_generalization.json), [`benchmarks/results/leave_one_family_out.json`](benchmarks/results/leave_one_family_out.json), [`benchmarks/results/leave_family_out.json`](benchmarks/results/leave_family_out.json)
+- **Raw Artifacts:** [`benchmarks/results/p2_480_benchmark.json`](benchmarks/results/p2_480_benchmark.json), [`benchmarks/results/p2_ablations.json`](benchmarks/results/p2_ablations.json), [`benchmarks/results/unseen_generalization.json`](benchmarks/results/unseen_generalization.json), [`benchmarks/results/leave_one_family_out.json`](benchmarks/results/leave_one_family_out.json), [`benchmarks/results/leave_family_out.json`](benchmarks/results/leave_family_out.json)
 - **Outcome / Imitation Model SHA-256 (prefix):** `ff4f729bef16c806` / `e911830e68f5cfd7`
 - **Train / Test Dataset SHA-256 (prefix):** `faefcec11755c370` / `1bbda6b7eb1dab7d`
 - **CI:** `.github/workflows/ci.yml` runs `pytest -v` on every push and pull request.

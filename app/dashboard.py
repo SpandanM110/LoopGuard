@@ -461,7 +461,7 @@ elif view == "Approval Queue, Kill Switch & Durable State":
             )
 
 else:
-    bench_data = _load_json(str(ROOT_DIR / "benchmarks/results/p2_400_benchmark.json"))
+    bench_data = _load_json(str(ROOT_DIR / "benchmarks/results/p2_480_benchmark.json"))
     ablation_data = _load_json(str(ROOT_DIR / "benchmarks/results/p2_ablations.json"))
     lofo_data = _load_json(str(ROOT_DIR / "benchmarks/results/leave_one_family_out.json"))
     l2fo_data = _load_json(str(ROOT_DIR / "benchmarks/results/leave_family_out.json"))

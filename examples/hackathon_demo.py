@@ -157,7 +157,7 @@ def run_demo() -> None:
             )
             print(f"[Stage 7] Stale worker gen=1 rejected downstream -> error={stale.get('error')}")
 
-            bench_path = Path("benchmarks/results/p2_400_benchmark.json")
+            bench_path = Path("benchmarks/results/p2_480_benchmark.json")
             if bench_path.exists():
                 b = json.loads(bench_path.read_text(encoding="utf-8"))
                 print(

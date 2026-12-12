@@ -213,7 +213,7 @@ def _train_ablation_pipeline(
 def run_benchmark_comparison(
     cases_per_family: int = 40,
     start_seed: int = 100,
-    output_path: str | Path = "benchmarks/results/p2_400_benchmark.json",
+    output_path: str | Path = "benchmarks/results/p2_480_benchmark.json",
 ) -> dict[str, Any]:
     """Run all 12 scenario families across Unprotected, Rule-Based, Rule-Imitation, and Outcome-Supervised."""
     scenarios = [

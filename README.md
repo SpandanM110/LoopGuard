@@ -121,7 +121,7 @@ python -m training.train
 python -m training.evaluate_model
 ```
 
-### 5. Run the P2 400-case benchmark, FastAPI API, and Streamlit dashboard
+### 5. Run the 480-task benchmark, FastAPI API, and Streamlit dashboard
 
 ```powershell
 # 480-task benchmark (40 seeds × 12 families) & ablation studies
@@ -175,7 +175,7 @@ Evaluated using [`benchmarks/benchmark_config.yaml`](benchmarks/benchmark_config
 
 ### 480-Task Benchmark Across 12 Scenario Families (Unseen Seeds 100–139)
 
-Evaluated inside the scenario-agnostic LangGraph runtime with **bounded 2-step recovery-window attribution** (`40` matched seeds × `12` scenario families = `480` tasks per configuration, [`benchmarks/results/p2_400_benchmark.json`](benchmarks/results/p2_400_benchmark.json)):
+Evaluated inside the scenario-agnostic LangGraph runtime with **bounded 2-step recovery-window attribution** (`40` matched seeds × `12` scenario families = `480` tasks per configuration, [`benchmarks/results/p2_480_benchmark.json`](benchmarks/results/p2_480_benchmark.json)):
 
 | Metric | Unprotected | Rule-Based | Rule-Imitation | Counterfactual Outcome-Supervised |
 |---|---:|---:|---:|---:|
@@ -187,7 +187,7 @@ Evaluated inside the scenario-agnostic LangGraph runtime with **bounded 2-step r
 | Wasted Call Reduction (WCR) | — | 66.67% | 52.71% | **83.72%** |
 | False Intervention Rate (FIR) | 0.00% | 12.50% | 12.50% | **0.00%** |
 
-- **Unseen Generalization & Cross-Family Reality Check:** On 40 tasks with unseen tool names & schemas ([`benchmarks/results/unseen_generalization.json`](benchmarks/results/unseen_generalization.json)), Counterfactual Outcome-Supervised achieves **50.00%** TCR (`[35.20%, 64.80%]` Wilson 95% CI, `0` false interventions, `170` wasted calls), matching `RuleBasedPolicy` (`50.00%`, `100` wasted). In a 12-family Leave-One-Family-Out evaluation ([`benchmarks/results/leave_one_family_out.json`](benchmarks/results/leave_one_family_out.json)), the deployed full policy averages **21.42%** macro LOFO accuracy; a **numeric-feature-only LOFO ablation** reaches **39.68%**, and balanced domain-agnostic training reaches **37.50%**, though numeric-only ablations perform worse on known runtime tasks (`86.67%` completion / `128` wasted vs. `100.00%` / `52` deployed) and match at `50.00%` unseen TCR, so `RuleBasedPolicy` remains the default baseline for out-of-distribution deployments while `LearnedModelPolicy` stays opt-in and guarded (`0/82` on Leave-Two-Families-Out; see [`LIMITATIONS.md`](LIMITATIONS.md) and [`EXPERIMENTS.md`](EXPERIMENTS.md)).
+- **Unseen Generalization & Cross-Family Reality Check:** On 40 tasks with unseen tool names & schemas ([`benchmarks/results/unseen_generalization.json`](benchmarks/results/unseen_generalization.json)), Counterfactual Outcome-Supervised achieves **50.00%** TCR (`[35.20%, 64.80%]` Wilson 95% CI, `0` false interventions, `170` wasted calls), matching `RuleBasedPolicy` (`50.00%`, `100` wasted). Across 12 Leave-One-Family-Out splits (3 seeds; [`benchmarks/results/leave_one_family_out.json`](benchmarks/results/leave_one_family_out.json)), the deployed full policy averages **21.42%** macro LOFO accuracy with **OOD ECE = 0.6841** (`39.68%` numeric-only, `37.50%` balanced domain-agnostic), while `numeric_only` performs worse on known runtime tasks (`86.67%` vs. `100.00%`) and matches at `50.00%` unseen TCR. Because cross-family transfer and L2FO (`0/82`) remain limited and synthetic simulator results do not establish universal production guarantees, `RuleBasedPolicy` remains the default baseline for unseen domains and `SafetyController` / `PolicyValidator` guardrails stay mandatory ([`LIMITATIONS.md`](LIMITATIONS.md), [`EXPERIMENTS.md`](EXPERIMENTS.md)).
 - **Runtime Safety, Service Boundary & HITL Architecture:**
   - `SQLiteCheckpointSaver` ([`loopguard/adapters/durable_checkpoint.py`](loopguard/adapters/durable_checkpoint.py)) implements the full LangGraph `BaseCheckpointSaver` contract (`put()` returns `RunnableConfig`, WAL-backed checkpointing, `lg_task_registry` duplicate/conflict tracking, and `lg_approval_sessions`), atomic state + `lg_audit_log` commits inside `BEGIN IMMEDIATE` transactions, and recursive + regex free-text secret scrubbing via `redact_audit_payload()`.
   - `examples/billing_http_service.py` enforces constant-time `X-Service-Token` (`LOOPGUARD_BILLING_SERVICE_TOKEN` >= 16 bytes) across `/tools/execute` and `/refunds/{resource_id}`, while production [`docker-compose.yml`](docker-compose.yml) keeps `billing` internal-only without host ports (opt-in local port `127.0.0.1:8001:8001` lives only in [`docker-compose.dev.yml`](docker-compose.dev.yml)).
@@ -214,6 +214,7 @@ LoopGuard/
 ├── SECURITY_TEST_MATRIX.md
 ├── LICENSE
 ├── Dockerfile
+├── .dockerignore                  # Excludes .env, .venv, .git, and runtime DBs from Docker image context
 ├── docker-compose.yml             # Production Compose (internal billing, API, dashboard via .env)
 ├── docker-compose.dev.yml         # Opt-in loopback port override for local billing debug (127.0.0.1:8001)
 ├── pyproject.toml

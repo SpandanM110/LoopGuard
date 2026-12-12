@@ -32,7 +32,7 @@ env/
 data/raw/*.jsonl
 data/processed/*.jsonl
 benchmarks/results/*.json
-!benchmarks/results/p2_400_benchmark.json
+!benchmarks/results/p2_480_benchmark.json
 !benchmarks/results/p2_ablations.json
 !benchmarks/results/unseen_generalization.json
 !benchmarks/results/leave_family_out.json

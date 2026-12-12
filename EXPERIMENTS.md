@@ -29,7 +29,7 @@
 ## Re-Run 480-Task Benchmark, Paired Comparisons & Dataset Leakage Audit (`BM-01`–`BM-09` / `AI-06`)
 
 - **Command:** `python -m loopguard.evaluation.ablation --cases-per-family 40 --start-seed 100`
-- **Artifacts:** [`benchmarks/results/p2_400_benchmark.json`](benchmarks/results/p2_400_benchmark.json), [`benchmarks/results/p2_ablations.json`](benchmarks/results/p2_ablations.json), [`benchmarks/results/unseen_generalization.json`](benchmarks/results/unseen_generalization.json), [`benchmarks/results/leave_family_out.json`](benchmarks/results/leave_family_out.json), [`benchmarks/results/dataset_audit.json`](benchmarks/results/dataset_audit.json)
+- **Artifacts:** [`benchmarks/results/p2_480_benchmark.json`](benchmarks/results/p2_480_benchmark.json), [`benchmarks/results/p2_ablations.json`](benchmarks/results/p2_ablations.json), [`benchmarks/results/unseen_generalization.json`](benchmarks/results/unseen_generalization.json), [`benchmarks/results/leave_family_out.json`](benchmarks/results/leave_family_out.json), [`benchmarks/results/dataset_audit.json`](benchmarks/results/dataset_audit.json)
 - **Known 480-Task Benchmark (`12` families × `40` matched seeds `100`–`139`):**
   - `unprotected`: `41.67%` TCR (`95%` Wilson `[37.34%, 46.13%]`, cluster-bootstrap `[16.67%, 66.67%]`) | `2,580` wasted calls (`mean 5.38`, `95% CI [4.97, 5.77]`)
   - `rule_based`: `83.33%` TCR (`95%` Wilson `[79.74%, 86.40%]`, cluster-bootstrap `[58.33%, 100.00%]`) | `80.95%` RSR | `12.50%` FIR | `860` wasted calls (`66.67%` WCR, `mean 1.79`)

@@ -157,9 +157,9 @@ def run_scenario(req: RunRequest) -> dict[str, Any]:
 
 @app.get("/benchmark")
 def get_benchmark() -> dict[str, Any]:
-    """Return the saved P2 400-case benchmark and ablation results if available (demo mode)."""
+    """Return the saved 480-task benchmark and ablation results if available (demo mode)."""
     _require_legacy_demo_enabled()
-    bench_path = Path("benchmarks/results/p2_400_benchmark.json")
+    bench_path = Path("benchmarks/results/p2_480_benchmark.json")
     ablation_path = Path("benchmarks/results/p2_ablations.json")
     return {
         "benchmark": json.loads(bench_path.read_text(encoding="utf-8")) if bench_path.exists() else None,

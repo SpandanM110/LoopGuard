@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-11T16:47:52.201787+00:00",
+  "generated_at": "2026-12-12T02:09:24.113470+00:00",
   "total_tasks": 480,
   "scenario_families": 12,
   "cases_per_family": 40,
@@ -8,7 +8,7 @@
     139
   ],
   "reproducibility": {
-    "git_commit": "70369e10ad83329d5a9238deadb1041d7f3d7cf2",
+    "git_commit": "8226317feaeaa8d946214b7e3f56472936ed6f79",
     "outcome_model_sha256": "ff4f729bef16c806",
     "imitation_model_sha256": "e911830e68f5cfd7",
     "train_dataset_sha256": "faefcec11755c370",
@@ -17,10 +17,10 @@
     "command": "python -m loopguard.evaluation.ablation --cases-per-family 40 --start-seed 100"
   },
   "runtimes_sec": {
-    "unprotected": 43.06,
-    "rule_based": 34.19,
-    "rule_imitation": 93.09,
-    "outcome_supervised": 71.35
+    "unprotected": 39.23,
+    "rule_based": 31.87,
+    "rule_imitation": 99.15,
+    "outcome_supervised": 66.76
   },
   "confidence_intervals_95": {
     "unprotected": {
