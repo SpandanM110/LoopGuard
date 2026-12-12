@@ -1199,7 +1199,7 @@ def test_true_multiprocess_approval_resume_race_exactly_once(tmp_path: Path) -> 
     assert paused.approval_status == "PENDING_APPROVAL"
 
     ctx = multiprocessing.get_context("spawn")
-    with multiprocessing.Manager() as mgr:
+    with ctx.Manager() as mgr:
         barrier = mgr.Barrier(2)
         with ctx.Pool(processes=2) as pool:
             outcomes = pool.map(

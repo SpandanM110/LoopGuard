@@ -32,12 +32,18 @@ def _mp_claim_then_exit_worker(args: tuple[str, str, float, bool]) -> None:
     os._exit(1)
 
 
-def _mp_sync_renew_worker(args: tuple[str, str, str, str, float, Any]) -> dict[str, Any]:
-    """Process A: waits until expiry-boundary offset, races renew_lease() against Process B's reclaim."""
-    rt_db, bill_db, task_id, tok_a, wait_sec, barrier = args
+def _mp_sync_renew_worker(args: tuple[str, str, str, float, Any, Any]) -> dict[str, Any]:
+    """Process A: initializes, claims short lease, syncs on race_barrier, sleeps wait_sec, races renew_lease()."""
+    rt_db, bill_db, task_id, wait_sec, pre_barrier, race_barrier = args
     saver = SQLiteCheckpointSaver(rt_db)
     svc = IndependentBillingService(bill_db)
-    barrier.wait(timeout=15.0)
+    pre_barrier.wait(timeout=15.0)
+    claimed = saver.claim_session_for_resume(task_id, lease_seconds=0.20, allocate_fencing=False)
+    if claimed is None:
+        race_barrier.wait(timeout=15.0)
+        return {"role": "renew", "won": False, "committed": False}
+    _, tok_a, _ = claimed
+    race_barrier.wait(timeout=15.0)
     if wait_sec > 0:
         time.sleep(wait_sec)
     won = saver.renew_lease(task_id, tok_a, lease_seconds=30.0)
@@ -55,12 +61,13 @@ def _mp_sync_renew_worker(args: tuple[str, str, str, str, float, Any]) -> dict[s
     return {"role": "renew", "won": won, "committed": committed}
 
 
-def _mp_sync_reclaim_worker(args: tuple[str, str, str, float, Any]) -> dict[str, Any]:
-    """Process B: waits until exact same expiry-boundary offset, races claim_session_for_resume()."""
-    rt_db, bill_db, task_id, wait_sec, barrier = args
+def _mp_sync_reclaim_worker(args: tuple[str, str, str, float, Any, Any]) -> dict[str, Any]:
+    """Process B: initializes, waits for A's claim via barriers, sleeps wait_sec, races claim_session_for_resume()."""
+    rt_db, bill_db, task_id, wait_sec, pre_barrier, race_barrier = args
     saver = SQLiteCheckpointSaver(rt_db)
     svc = IndependentBillingService(bill_db)
-    barrier.wait(timeout=15.0)
+    pre_barrier.wait(timeout=15.0)
+    race_barrier.wait(timeout=15.0)
     if wait_sec > 0:
         time.sleep(wait_sec)
     claimed = saver.claim_session_for_resume(task_id, lease_seconds=30.0, allocate_fencing=False)
@@ -80,9 +87,9 @@ def _mp_sync_reclaim_worker(args: tuple[str, str, str, float, Any]) -> dict[str,
     return {"role": "reclaim", "won": won, "committed": committed}
 
 
-def _mp_worker_a_stalled_downstream(args: tuple[str, str, str, Any]) -> dict[str, Any]:
-    """Worker A claims short lease, gets gen 1, sleeps past expiry, attempts renew + delayed downstream write."""
-    rt_db, bill_db, task_id, ev = args
+def _mp_worker_a_stalled_downstream(args: tuple[str, str, str, Any, Any]) -> dict[str, Any]:
+    """Worker A claims short lease, gets gen 1, waits until B takes over & commits, then attempts renew + delayed commit."""
+    rt_db, bill_db, task_id, started_ev, b_committed_ev = args
     saver = SQLiteCheckpointSaver(rt_db)
     svc = IndependentBillingService(bill_db)
     claimed = saver.claim_session_for_resume(task_id, lease_seconds=0.18, allocate_fencing=False)
@@ -90,8 +97,9 @@ def _mp_worker_a_stalled_downstream(args: tuple[str, str, str, Any]) -> dict[str
         return {"claimed": False}
     _, tok_a, _ = claimed
     gen_a = saver.allocate_fencing_generation(task_id, tok_a, target_or_args="cust_contend")
-    ev.set()
-    time.sleep(0.45)
+    started_ev.set()
+    if not b_committed_ev.wait(timeout=15.0):
+        return {"claimed": True, "gen_a": gen_a, "renew_after_expiry": None, "alloc_after_expiry": "timeout", "ds_error": "timeout"}
     renew_after_expiry = saver.renew_lease(task_id, tok_a, lease_seconds=10.0)
     alloc_after_expiry = saver.allocate_fencing_generation(task_id, tok_a, target_or_args="cust_contend")
     ds_res = svc.execute(
@@ -109,11 +117,12 @@ def _mp_worker_a_stalled_downstream(args: tuple[str, str, str, Any]) -> dict[str
     }
 
 
-def _mp_worker_b_takeover_downstream(args: tuple[str, str, str, Any]) -> dict[str, Any]:
-    """Worker B waits until A started, waits past A's short lease expiry, reclaims gen 2, and commits."""
-    rt_db, bill_db, task_id, ev = args
-    ev.wait(timeout=10.0)
-    time.sleep(0.28)
+def _mp_worker_b_takeover_downstream(args: tuple[str, str, str, Any, Any]) -> dict[str, Any]:
+    """Worker B waits until A started, waits past A's short lease expiry, reclaims gen 2, commits, and signals A."""
+    rt_db, bill_db, task_id, started_ev, b_committed_ev = args
+    if not started_ev.wait(timeout=15.0):
+        return {"claimed": False}
+    time.sleep(0.25)
     saver = SQLiteCheckpointSaver(rt_db)
     svc = IndependentBillingService(bill_db)
     claimed = saver.claim_session_for_resume(task_id, lease_seconds=30.0, allocate_fencing=False)
@@ -127,6 +136,7 @@ def _mp_worker_b_takeover_downstream(args: tuple[str, str, str, Any]) -> dict[st
         idempotency_key="idem-winner-b",
         fencing_token=gen_b,
     )
+    b_committed_ev.set()
     return {"claimed": True, "gen_b": gen_b, "refunded": ds_res.get("observation", {}).get("refunded")}
 
 
@@ -467,19 +477,17 @@ def test_synchronized_multiprocess_renewal_vs_reclamation_at_exact_expiry_bounda
         {"task_id": "sync_race", "approved_target": "cust_sync", "approval_expires_at": time.time() + 120.0},
         status="PENDING_APPROVAL",
     )
-    claimed = saver.claim_session_for_resume("sync_race", lease_seconds=0.20, allocate_fencing=False)
-    assert claimed is not None
-    _, tok_a, _ = claimed
 
     ctx = multiprocessing.get_context("spawn")
-    with multiprocessing.Manager() as mgr:
-        barrier = mgr.Barrier(2)
+    with ctx.Manager() as mgr:
+        pre_barrier = mgr.Barrier(2)
+        race_barrier = mgr.Barrier(2)
         with ctx.Pool(processes=2) as pool:
             a_async = pool.apply_async(
-                _mp_sync_renew_worker, ((rt_db, bill_db, "sync_race", tok_a, wait_sec, barrier),)
+                _mp_sync_renew_worker, ((rt_db, bill_db, "sync_race", wait_sec, pre_barrier, race_barrier),)
             )
             b_async = pool.apply_async(
-                _mp_sync_reclaim_worker, ((rt_db, bill_db, "sync_race", wait_sec, barrier),)
+                _mp_sync_reclaim_worker, ((rt_db, bill_db, "sync_race", wait_sec, pre_barrier, race_barrier),)
             )
             out_a = a_async.get(timeout=15.0)
             out_b = b_async.get(timeout=15.0)
@@ -506,11 +514,16 @@ def test_simultaneous_multiprocess_lease_renewal_reclamation_and_downstream_cont
     )
 
     ctx = multiprocessing.get_context("spawn")
-    with multiprocessing.Manager() as mgr:
+    with ctx.Manager() as mgr:
         started_ev = mgr.Event()
+        b_committed_ev = mgr.Event()
         with ctx.Pool(processes=2) as pool:
-            res_a = pool.apply_async(_mp_worker_a_stalled_downstream, ((rt_db, bill_db, "mp_contend", started_ev),))
-            res_b = pool.apply_async(_mp_worker_b_takeover_downstream, ((rt_db, bill_db, "mp_contend", started_ev),))
+            res_a = pool.apply_async(
+                _mp_worker_a_stalled_downstream, ((rt_db, bill_db, "mp_contend", started_ev, b_committed_ev),)
+            )
+            res_b = pool.apply_async(
+                _mp_worker_b_takeover_downstream, ((rt_db, bill_db, "mp_contend", started_ev, b_committed_ev),)
+            )
             out_a = res_a.get(timeout=15.0)
             out_b = res_b.get(timeout=15.0)
 

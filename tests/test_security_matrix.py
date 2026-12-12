@@ -905,20 +905,22 @@ def test_custom_model_path_integrity_missing_and_malformed_metadata(tmp_path: Pa
         LearnedModelPolicy(model_path=custom_model, verify_integrity=True)
 
 
-def _mp_ledger_worker(args: tuple[str, int, str]) -> dict[str, Any]:
-    import time
+def _mp_ledger_worker(args: tuple[str, int, str, Any]) -> dict[str, Any]:
     from examples.external_service_demo import DownstreamLedgerService
 
-    db_path, fencing_gen, idem_key = args
-    if fencing_gen == 1:
-        time.sleep(0.15)
+    db_path, fencing_gen, idem_key, gen2_committed_ev = args
     ledger = DownstreamLedgerService(db_path)
-    return ledger.execute(
+    if fencing_gen == 1 and not gen2_committed_ev.wait(timeout=15.0):
+        return {"observation": {}, "error": "Timed out waiting for gen 2 commit"}
+    res = ledger.execute(
         "execute_sensitive_action",
         {"target_id": "acc_mp", "gen": fencing_gen},
         idempotency_key=idem_key,
         fencing_token=fencing_gen,
     )
+    if fencing_gen == 2:
+        gen2_committed_ev.set()
+    return res
 
 
 def test_multiprocess_concurrent_downstream_ledger_fencing(tmp_path: Path) -> None:
@@ -928,11 +930,13 @@ def test_multiprocess_concurrent_downstream_ledger_fencing(tmp_path: Path) -> No
     db_file = str(tmp_path / "mp_ledger.db")
     DownstreamLedgerService(db_file)
     ctx = multiprocessing.get_context("spawn")
-    with ctx.Pool(processes=2) as pool:
-        results = pool.map(
-            _mp_ledger_worker,
-            [(db_file, 2, "mp_k2"), (db_file, 1, "mp_k1")],
-        )
+    with ctx.Manager() as mgr:
+        gen2_committed_ev = mgr.Event()
+        with ctx.Pool(processes=2) as pool:
+            results = pool.map(
+                _mp_ledger_worker,
+                [(db_file, 2, "mp_k2", gen2_committed_ev), (db_file, 1, "mp_k1", gen2_committed_ev)],
+            )
     res_gen2, res_gen1 = results
     assert res_gen2["observation"]["committed"] is True
     assert res_gen1["error"] is not None
