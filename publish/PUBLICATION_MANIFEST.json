@@ -47,7 +47,8 @@
   "python_version": "3.12",
   "framework": "scikit-learn",
   "framework_version": "1.10.0",
-  "kaggle_dataset_url": "Pending",
-  "kaggle_notebook_url": "Pending",
-  "huggingface_model_url": "https://huggingface.co/SpandanM110/loopguard-recovery-policy"
+  "kaggle_dataset_url": "https://www.kaggle.com/datasets/spandanmukherjee/loopguard-counterfactual-recovery-policy",
+  "kaggle_notebook_url": "https://www.kaggle.com/code/spandanmukherjee/loopguard-adaptive-runtime-recovery-experiments",
+  "huggingface_model_url": "https://huggingface.co/SpandanM110/loopguard-recovery-policy",
+  "huggingface_space_url": "https://huggingface.co/spaces/SpandanM110/loopguard-demo"
 }

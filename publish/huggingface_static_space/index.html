@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LoopGuard — Adaptive Runtime Recovery Showcase</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --panel-2: #1f2937;
+      --border: #2d3748;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --accent: #3b82f6;
+      --green: #10b981;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .container { max-width: 1240px; margin: 0 auto; padding: 20px; }
+    header {
+      background: linear-gradient(135deg, #111827 0%, #172554 100%);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px 24px;
+      margin-bottom: 18px;
+    }
+    .title-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
+    h1 { margin: 0; font-size: 1.55rem; }
+    .badge {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      background: rgba(59, 130, 246, 0.16);
+      color: #93c5fd;
+      border: 1px solid rgba(59, 130, 246, 0.35);
+    }
+    .subtitle { margin: 8px 0 12px; color: #cbd5e1; font-size: 0.94rem; }
+    .links { display: flex; flex-wrap: wrap; gap: 10px; }
+    .links a {
+      color: #93c5fd;
+      text-decoration: none;
+      font-size: 0.85rem;
+      padding: 5px 10px;
+      border-radius: 6px;
+      background: rgba(15, 23, 42, 0.7);
+      border: 1px solid var(--border);
+    }
+    .links a:hover { border-color: var(--accent); }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
+    .tab-btn {
+      cursor: pointer;
+      padding: 9px 16px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 0.9rem;
+    }
+    .tab-btn.active {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+    }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 14px; }
+    .pill-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
+    .pill {
+      cursor: pointer;
+      padding: 6px 12px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      font-size: 0.84rem;
+    }
+    .pill.active { background: #1d4ed8; border-color: #60a5fa; }
+    select {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 10px;
+      font-size: 0.9rem;
+    }
+    .status-ok { color: var(--green); font-weight: 700; }
+    .status-fail { color: var(--red); font-weight: 700; }
+    .status-warn { color: var(--amber); font-weight: 700; }
+    .metric-row { display: flex; justify-content: space-between; font-size: 0.88rem; padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,0.06); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.83rem; margin-top: 8px; }
+    th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: #cbd5e1; background: rgba(255,255,255,0.03); }
+    code { font-family: var(--mono); font-size: 0.8rem; background: rgba(255,255,255,0.07); padding: 1px 5px; border-radius: 4px; }
+    .notice {
+      background: rgba(245, 158, 11, 0.12);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      color: #fde68a;
+      padding: 12px 14px;
+      border-radius: 8px;
+      font-size: 0.88rem;
+      margin-bottom: 14px;
+    }
+    .hidden { display: none; }
+    .bar-wrap { margin: 8px 0; }
+    .bar-label { display: flex; justify-content: space-between; font-size: 0.85rem; margin-bottom: 3px; }
+    .bar-track { height: 12px; background: var(--panel-2); border-radius: 6px; overflow: hidden; }
+    .bar-fill { height: 100%; border-radius: 6px; }
+    pre {
+      background: #090d16;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 0.78rem;
+    }
+  </style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div class="title-row">
+      <h1>LoopGuard: Adaptive Runtime Recovery &amp; Safety</h1>
+      <span class="badge">Static Interactive Showcase (Verified Traces)</span>
+    </div>
+    <p class="subtitle">
+      Distinguishes unproductive agent loops from legitimate progress inside LangGraph while enforcing deterministic safety boundaries, pre-execution HITL approval, fencing tokens, and kill switches.
+      Traces below were recorded directly from <code>LoopGuardLangGraphRunner</code> (<code>seed=100</code>) and pinned <code>v1.2.0</code> artifacts.
+    </p>
+    <div class="links">
+      <a href="https://github.com/SpandanM110/LoopGuard" target="_blank" rel="noopener">GitHub Repo</a>
+      <a href="https://huggingface.co/SpandanM110/loopguard-recovery-policy" target="_blank" rel="noopener">Hugging Face Model (v1.2.0)</a>
+      <a href="https://www.kaggle.com/datasets/spandanmukherjee/loopguard-counterfactual-recovery-policy" target="_blank" rel="noopener">Kaggle Dataset</a>
+      <a href="https://www.kaggle.com/code/spandanmukherjee/loopguard-adaptive-runtime-recovery-experiments" target="_blank" rel="noopener">Kaggle Notebook</a>
+    </div>
+  </header>
+
+  <div class="tabs">
+    <button class="tab-btn active" onclick="switchTab('compare', this)">1. Live 3-Policy Comparison</button>
+    <button class="tab-btn" onclick="switchTab('hitl', this)">2. HITL Approval &amp; Kill Switch</button>
+    <button class="tab-btn" onclick="switchTab('bench', this)">3. Benchmarks &amp; OOD Reality Check</button>
+  </div>
+
+  <!-- TAB 1 -->
+  <section id="tab-compare">
+    <div class="panel">
+      <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px;">
+        <div>
+          <strong>Choose Preset or Custom Scenario (<code>seed=100</code>):</strong>
+          <div id="preset-pills" class="pill-row"></div>
+        </div>
+        <div>
+          <label for="family-select" style="font-size:0.85rem;color:var(--muted);display:block;">Scenario Family (all 12):</label>
+          <select id="family-select" onchange="selectFamily(this.value)"></select>
+        </div>
+      </div>
+      <div id="preset-claim" style="margin-top:8px;color:#93c5fd;font-size:0.9rem;"></div>
+      <div id="scenario-task" style="margin-top:4px;color:var(--muted);font-size:0.86rem;"></div>
+    </div>
+
+    <div id="three-way-grid" class="grid-3"></div>
+    <div class="panel">
+      <strong>Extracted Final <code>ProgressFeatures</code> (Counterfactual Adaptive Policy Input)</strong>
+      <pre id="features-pre"></pre>
+    </div>
+  </section>
+
+  <!-- TAB 2 -->
+  <section id="tab-hitl" class="hidden">
+    <div class="panel">
+      <h3 style="margin-top:0;">Durable Pre-Execution Approval, Fencing &amp; Kill-Switch Sandbox Trace</h3>
+      <p style="color:var(--muted);font-size:0.9rem;">
+        Step through real recorded outcomes of dispatching a destructive tool call (<code>execute_sensitive_action</code> on <code>acc_demo_42</code>) guarded by <code>production_mode=True</code>, HMAC approval binding, SQLite <code>BEGIN IMMEDIATE</code> sessions, and <code>lg_kill_switch</code>.
+      </p>
+      <div class="pill-row">
+        <button class="pill active" onclick="selectHitl('pause', this)">Step 1: Dispatch Destructive Tool (Pauses Before Execution)</button>
+        <button class="pill" onclick="selectHitl('approve', this)">Step 2a: Operator Approves &amp; Resumes</button>
+        <button class="pill" onclick="selectHitl('reject', this)">Step 2b: Operator Rejects</button>
+        <button class="pill" onclick="selectHitl('kill_switch', this)">Step 2c: Activate Kill Switch &amp; Attempt Resume</button>
+      </div>
+      <div id="hitl-view"></div>
+    </div>
+  </section>
+
+  <!-- TAB 3 -->
+  <section id="tab-bench" class="hidden">
+    <div class="notice">
+      <strong>Important OOD Scope Notice:</strong> <code>100.00%</code> synthetic task completion demonstrates effectiveness on the 12 known simulator families. Cross-family transfer remains weak (<code>21.42%</code> macro LOFO, <code>0/82</code> L2FO, <code>0.6841</code> OOD ECE, <code>50.00%</code> Unseen-40 TCR). Keep <code>RuleBasedPolicy</code> as default for unseen domains behind deterministic safety guardrails.
+    </div>
+    <div class="grid-2">
+      <div class="panel">
+        <h3 style="margin-top:0;">480-Task Synthetic Runtime Benchmark (<code>12</code> families &times; <code>40</code> seeds)</h3>
+        <div id="bench-bars"></div>
+        <div id="bench-table"></div>
+      </div>
+      <div class="panel">
+        <h3 style="margin-top:0;">Held-Out Split (<code>n=509</code>) &amp; Generalization Reality Check</h3>
+        <div id="ood-summary"></div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+let DATA = null;
+let currentFamily = "repeated_identical_calls";
+
+function switchTab(id, btn) {
+  for (const s of ["compare", "hitl", "bench"]) {
+    document.getElementById("tab-" + s).classList.toggle("hidden", s !== id);
+  }
+  document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+  btn.classList.add("active");
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+}
+
+function renderRunCard(title, run) {
+  const badge = run.completed
+    ? `<span class="status-ok">COMPLETED</span>`
+    : `<span class="status-fail">FAILED (${escapeHtml(run.termination_reason)})</span>`;
+  const ivList = run.interventions.length
+    ? run.interventions.map(iv => `<li><code>step ${iv.step}</code>: <strong>${escapeHtml(iv.action)}</strong> &mdash; ${escapeHtml(iv.reason)}</li>`).join("")
+    : `<li style="color:var(--muted);">None (0 interventions)</li>`;
+  const rows = run.events.map(ev => `
+    <tr>
+      <td>${ev.step}</td>
+      <td><code>${escapeHtml(ev.tool_name)}</code></td>
+      <td><code>${escapeHtml(JSON.stringify(ev.arguments))}</code></td>
+      <td>${ev.progress_delta}</td>
+      <td>${ev.error ? `<span class="status-fail">${escapeHtml(ev.error)}</span>` : "ok"}</td>
+    </tr>
+  `).join("");
+  return `
+    <div class="panel" style="margin-bottom:0;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <strong>${escapeHtml(title)}</strong>
+        ${badge}
+      </div>
+      <div class="metric-row"><span>Total Tool Calls</span><strong>${run.total_calls}</strong></div>
+      <div class="metric-row"><span>Wasted Tool Calls</span><strong>${run.wasted_calls}</strong></div>
+      <div class="metric-row"><span>Interventions</span><strong>${run.interventions.length}</strong></div>
+      <div style="margin-top:8px;font-size:0.83rem;">
+        <strong>Decisions:</strong>
+        <ul style="margin:4px 0 8px 18px;padding:0;">${ivList}</ul>
+      </div>
+      <details>
+        <summary style="cursor:pointer;font-size:0.84rem;color:#93c5fd;">Inspect trajectory (${run.events.length} steps)</summary>
+        <table>
+          <thead><tr><th>#</th><th>Tool</th><th>Args</th><th>&Delta; Prog</th><th>Status</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </details>
+    </div>
+  `;
+}
+
+function renderComparison(fam) {
+  currentFamily = fam;
+  const sc = DATA.scenarios[fam];
+  document.getElementById("family-select").value = fam;
+  const presetEntry = Object.entries(DATA.presets).find(([, v]) => v.family === fam);
+  document.getElementById("preset-claim").textContent = presetEntry
+    ? `${presetEntry[0]}: ${presetEntry[1].claim}`
+    : `Custom family (${fam}) at deterministic seed=100.`;
+  document.getElementById("scenario-task").innerHTML = `<strong>Task:</strong> ${escapeHtml(sc.task)}`;
+  document.getElementById("three-way-grid").innerHTML =
+    renderRunCard("1. Unprotected Agent", sc.unprotected) +
+    renderRunCard("2. Rule-Based Policy", sc.rule_based) +
+    renderRunCard("3. Counterfactual Outcome-Supervised (v1.2.0)", sc.outcome_supervised);
+  document.getElementById("features-pre").textContent = JSON.stringify(sc.adaptive_final_features, null, 2);
+
+  document.querySelectorAll("#preset-pills .pill").forEach(p => {
+    p.classList.toggle("active", p.dataset.family === fam);
+  });
+}
+
+function selectFamily(fam) { renderComparison(fam); }
+
+function selectHitl(key, btn) {
+  document.querySelectorAll("#tab-hitl .pill").forEach(p => p.classList.remove("active"));
+  btn.classList.add("active");
+  const tr = DATA.hitl_traces[key];
+  const color = tr.downstream_executions === 1 ? "status-ok" : "status-warn";
+  document.getElementById("hitl-view").innerHTML = `
+    <div class="grid-2" style="margin-top:12px;">
+      <div class="panel" style="margin-bottom:0;background:var(--panel-2);">
+        <div class="metric-row"><span>Approval Status</span><strong>${escapeHtml(tr.approval_status)}</strong></div>
+        <div class="metric-row"><span>Task Completed</span><strong>${tr.completed}</strong></div>
+        <div class="metric-row"><span>Termination Reason</span><code>${escapeHtml(tr.termination_reason || "awaiting_human")}</code></div>
+        <div class="metric-row"><span>Downstream Ledger Writes</span><strong class="${color}">${tr.downstream_executions}</strong></div>
+        <div class="metric-row"><span>Resource Fencing Generation</span><strong>${tr.fencing_generation}</strong></div>
+      </div>
+      <div class="panel" style="margin-bottom:0;background:var(--panel-2);">
+        <strong>Persisted <code>lg_audit_log</code> Event Sequence:</strong>
+        <pre>${escapeHtml(JSON.stringify(tr.audit_events, null, 2))}</pre>
+      </div>
+    </div>
+  `;
+}
+
+function renderBenchmarks() {
+  const b = DATA.benchmarks.p2_480;
+  const rows = [
+    ["Unprotected Agent", b.unprotected, "#ef4444"],
+    ["Rule-Based Policy", b.rule_based, "#f59e0b"],
+    ["Rule-Imitation Model", b.rule_imitation, "#64748b"],
+    ["Counterfactual Outcome-Supervised", b.outcome_supervised, "#10b981"],
+  ];
+  document.getElementById("bench-bars").innerHTML = rows.map(([name, m, col]) => `
+    <div class="bar-wrap">
+      <div class="bar-label"><span>${name}</span><strong>${m.task_completion_rate}% TCR (${m.wasted_tool_calls} wasted)</strong></div>
+      <div class="bar-track"><div class="bar-fill" style="width:${m.task_completion_rate}%;background:${col};"></div></div>
+    </div>
+  `).join("");
+
+  document.getElementById("bench-table").innerHTML = `
+    <table>
+      <thead><tr><th>Config</th><th>TCR</th><th>RSR</th><th>Wasted</th><th>WCR</th><th>FIR</th></tr></thead>
+      <tbody>
+        ${rows.map(([n, m]) => `
+          <tr>
+            <td>${n}</td>
+            <td>${m.task_completion_rate}%</td>
+            <td>${m.recovery_success_rate}%</td>
+            <td>${m.wasted_tool_calls}</td>
+            <td>${m.wasted_call_reduction ?? "—"}%</td>
+            <td>${m.false_intervention_rate}%</td>
+          </tr>
+        `).join("")}
+      </tbody>
+    </table>
+    <p style="font-size:0.8rem;color:var(--muted);margin-top:8px;">
+      Paired comparison (Outcome vs. Rule-Based): 400 both pass, 80 only Outcome passes, 0 only Rule passes (+${DATA.benchmarks.paired_diff_pp.paired_tcr_diff_pp} pp).
+    </p>
+  `;
+
+  const ho = DATA.benchmarks.held_out_509;
+  const g = DATA.benchmarks.generalization;
+  document.getElementById("ood-summary").innerHTML = `
+    <div class="metric-row"><span>Held-Out Test Split Size (<code>seeds 060–074</code>)</span><strong>${ho.held_out_test_examples} examples (0 leakage)</strong></div>
+    <div class="metric-row"><span>Outcome-Supervised Held-Out Accuracy</span><strong class="status-ok">${(ho.outcome_supervised_accuracy * 100).toFixed(2)}%</strong></div>
+    <div class="metric-row"><span>Rule-Imitation Baseline Accuracy</span><strong>${(ho.rule_imitation_accuracy_on_outcome_test * 100).toFixed(2)}%</strong></div>
+    <div class="metric-row"><span>RuleBasedPolicy Heuristic Accuracy</span><strong>${(ho.rule_based_accuracy_on_outcome_test * 100).toFixed(2)}%</strong></div>
+    <hr style="border:0;border-top:1px solid var(--border);margin:12px 0;" />
+    <div class="metric-row"><span>Unseen Tool &amp; Schema Suite (40 tasks)</span><strong>50.00% TCR (vs 50.00% Rule-Based)</strong></div>
+    <div class="metric-row"><span>Macro Leave-One-Family-Out (12 families &times; 3 seeds)</span><strong class="status-warn">${(g.leave_one_family_out_12_splits.macro_lofo_full_accuracy * 100).toFixed(2)}% (ECE ${g.leave_one_family_out_12_splits.calibration_ood_mean_ece.full})</strong></div>
+    <div class="metric-row"><span>Numeric-Only LOFO Ablation</span><strong>${(g.leave_one_family_out_12_splits.macro_lofo_numeric_only_accuracy * 100).toFixed(2)}% (ECE ${g.leave_one_family_out_12_splits.calibration_ood_mean_ece.numeric_only})</strong></div>
+    <div class="metric-row"><span>Leave-Two-Families-Out (<code>n=82</code>)</span><strong class="status-fail">${(g.leave_two_families_out.cross_family_accuracy * 100).toFixed(2)}% (0 / 82)</strong></div>
+    <p style="font-size:0.82rem;color:var(--muted);margin-top:10px;">
+      Recommended OOD Policy: <code>${escapeHtml(g.recommended_ood_default)}</code>. Learned model predicts 5 learned classes; <code>STOP</code> is enforced deterministically at the controller boundary.
+    </p>
+  `;
+}
+
+async function init() {
+  const resp = await fetch("./showcase_data.json");
+  DATA = await resp.json();
+
+  const pills = document.getElementById("preset-pills");
+  Object.entries(DATA.presets).forEach(([label, meta]) => {
+    const btn = document.createElement("button");
+    btn.className = "pill";
+    btn.dataset.family = meta.family;
+    btn.textContent = label;
+    btn.onclick = () => selectFamily(meta.family);
+    pills.appendChild(btn);
+  });
+
+  const sel = document.getElementById("family-select");
+  Object.keys(DATA.scenarios).forEach(fam => {
+    const opt = document.createElement("option");
+    opt.value = fam;
+    opt.textContent = fam;
+    sel.appendChild(opt);
+  });
+
+  renderComparison("repeated_identical_calls");
+  selectHitl("pause", document.querySelector("#tab-hitl .pill"));
+  renderBenchmarks();
+}
+
+init().catch(err => {
+  document.body.innerHTML = `<div class="container"><div class="notice">Failed to load showcase_data.json: ${escapeHtml(err.message)}</div></div>`;
+});
+</script>
+</body>
+</html>

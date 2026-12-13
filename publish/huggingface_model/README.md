@@ -22,8 +22,9 @@ metrics:
 **Source Commit:** `8127398ccf9444d403d0bcbf7a3dd15af783d2ec`  
 **Artifact Filename:** `loopguard_policy_v1.joblib` (`615,858` bytes)  
 **Artifact SHA-256:** `ff4f729bef16c806998b2212633f8198bcea4f41b73e7a7536eee5b7fe2e9afc`  
-**Kaggle Dataset:** Pending public upload  
-**Kaggle Reproducibility Notebook:** Pending public upload  
+**Kaggle Dataset:** [https://www.kaggle.com/datasets/spandanmukherjee/loopguard-counterfactual-recovery-policy](https://www.kaggle.com/datasets/spandanmukherjee/loopguard-counterfactual-recovery-policy)  
+**Kaggle Reproducibility Notebook:** [https://www.kaggle.com/code/spandanmukherjee/loopguard-adaptive-runtime-recovery-experiments](https://www.kaggle.com/code/spandanmukherjee/loopguard-adaptive-runtime-recovery-experiments)  
+**Hugging Face Showcase Space (Static):** [https://huggingface.co/spaces/SpandanM110/loopguard-demo](https://huggingface.co/spaces/SpandanM110/loopguard-demo)  
 
 > **Important Scope & Safety Notice:** This artifact is a **research scikit-learn pipeline** trained on counterfactual simulator rollouts—not a Hugging Face Transformers model and not a standalone production safety controller. Cross-family Leave-One-Family-Out accuracy averages `21.42%` (`ECE = 0.6841`), Leave-Two-Families-Out scores `0/82`, and unseen-schema task completion matches rule-based execution at `50.00%`. For unseen domains, keep LoopGuard's `RuleBasedPolicy` default and enforce deterministic `SafetyController`, `PolicyValidator`, and human-approval gates.
 
@@ -206,6 +207,9 @@ print("Recovery action:", pipeline.predict(pd.DataFrame([row]))[0])
 ### Citation & Canonical References
 
 - GitHub Repository: https://github.com/SpandanM110/LoopGuard
+- Kaggle Dataset: https://www.kaggle.com/datasets/spandanmukherjee/loopguard-counterfactual-recovery-policy
+- Kaggle Reproducibility Notebook: https://www.kaggle.com/code/spandanmukherjee/loopguard-adaptive-runtime-recovery-experiments
+- Hugging Face Model: https://huggingface.co/SpandanM110/loopguard-recovery-policy
 - Dataset Methodology (`DATASET.md`): https://github.com/SpandanM110/LoopGuard/blob/main/DATASET.md
 - Benchmark Report (`BENCHMARK.md`): https://github.com/SpandanM110/LoopGuard/blob/main/BENCHMARK.md
 - Generalization Experiments (`EXPERIMENTS.md`): https://github.com/SpandanM110/LoopGuard/blob/main/EXPERIMENTS.md
