@@ -1,0 +1,20 @@
+{
+  "title": "LoopGuard: Counterfactual Recovery Policy Dataset",
+  "subtitle": "Counterfactual recovery trajectories & outcome labels for AI agent research.",
+  "id": "spandanmukherjee/loopguard-counterfactual-recovery-policy",
+  "licenses": [
+    {
+      "name": "apache-2.0"
+    }
+  ],
+  "keywords": [
+    "artificial-intelligence",
+    "machine-learning",
+    "reinforcement-learning",
+    "synthetic-data",
+    "agentic-ai",
+    "llm-agents",
+    "langgraph",
+    "classification"
+  ]
+}

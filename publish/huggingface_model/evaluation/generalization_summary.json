@@ -1,0 +1,30 @@
+{
+  "summary_scope": "out_of_distribution_and_cross_family_generalization",
+  "unseen_tool_schema_suite": {
+    "source": "benchmarks/results/unseen_generalization.json",
+    "total_tasks_per_config": 40,
+    "unprotected": {"tcr_pct": 50.0, "wilson_95_ci_pct": [35.2, 64.8], "wasted_calls": 180, "false_interventions": 0},
+    "rule_based": {"tcr_pct": 50.0, "wilson_95_ci_pct": [35.2, 64.8], "wasted_calls": 100, "false_interventions": 0},
+    "rule_imitation": {"tcr_pct": 25.0, "wilson_95_ci_pct": [14.19, 40.19], "wasted_calls": 200, "false_interventions": 0},
+    "outcome_supervised": {"tcr_pct": 50.0, "wilson_95_ci_pct": [35.2, 64.8], "wasted_calls": 170, "false_interventions": 0}
+  },
+  "leave_one_family_out_12_splits": {
+    "source": "benchmarks/results/leave_one_family_out.json",
+    "macro_lofo_full_accuracy": 0.2142,
+    "macro_lofo_numeric_only_accuracy": 0.3968,
+    "macro_lofo_domain_agnostic_balanced_accuracy": 0.375,
+    "calibration_ood_mean_ece": {
+      "full": 0.6841,
+      "numeric_only": 0.5952,
+      "domain_agnostic_balanced": 0.6107
+    }
+  },
+  "leave_two_families_out": {
+    "source": "benchmarks/results/leave_family_out.json",
+    "held_out_families": ["delayed_recovery_retry", "polling_changing_state"],
+    "train_examples": 1423,
+    "test_examples": 82,
+    "cross_family_accuracy": 0.0
+  },
+  "recommended_ood_default": "RuleBasedPolicy behind mandatory PolicyValidator and SafetyController guardrails"
+}

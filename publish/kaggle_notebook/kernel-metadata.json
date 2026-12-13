@@ -1,0 +1,16 @@
+{
+  "id": "spandanmukherjee/loopguard-adaptive-runtime-recovery-experiments",
+  "title": "LoopGuard Adaptive Runtime Recovery Experiments",
+  "code_file": "loopguard_reproducibility.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": false,
+  "enable_gpu": false,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "dataset_sources": [
+    "spandanmukherjee/loopguard-counterfactual-recovery-policy"
+  ],
+  "competition_sources": [],
+  "kernel_sources": []
+}

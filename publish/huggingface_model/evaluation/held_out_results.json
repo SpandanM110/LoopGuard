@@ -1,0 +1,62 @@
+{
+  "evaluation_type": "held_out_classification_current_test_split",
+  "dataset_file": "data/test.jsonl",
+  "dataset_sha256": "1bbda6b7eb1dab7d6d13346a0cdb297f7f5ef588f7d5ad6cce0ef0b8a77df2e7",
+  "model_artifact": "loopguard_policy_v1.joblib",
+  "model_sha256": "ff4f729bef16c806998b2212633f8198bcea4f41b73e7a7536eee5b7fe2e9afc",
+  "source_commit": "8127398ccf9444d403d0bcbf7a3dd15af783d2ec",
+  "held_out_test_examples": 509,
+  "outcome_supervised_accuracy": 1.0,
+  "rule_imitation_accuracy_on_outcome_test": 0.4715,
+  "rule_based_accuracy_on_outcome_test": 0.4715,
+  "classes": [
+    "ASK_HUMAN",
+    "CONTINUE",
+    "REPLAN",
+    "RETRY_MODIFIED",
+    "SWITCH_TOOL"
+  ],
+  "per_class_metrics": {
+    "ASK_HUMAN": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "support": 15
+    },
+    "CONTINUE": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "support": 202
+    },
+    "REPLAN": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "support": 15
+    },
+    "RETRY_MODIFIED": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "support": 255
+    },
+    "SWITCH_TOOL": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "support": 22
+    }
+  },
+  "confusion_matrix": [
+    [15, 0, 0, 0, 0],
+    [0, 202, 0, 0, 0],
+    [0, 0, 15, 0, 0],
+    [0, 0, 0, 255, 0],
+    [0, 0, 0, 0, 22]
+  ],
+  "notes": [
+    "Evaluated directly on the 509 held-out counterfactual test examples (split_group seeds 060-074) with 0 overlap against train/validation.",
+    "Learned model outputs 5 classes (ASK_HUMAN, CONTINUE, REPLAN, RETRY_MODIFIED, SWITCH_TOOL); STOP is a runtime controller safety action."
+  ]
+}

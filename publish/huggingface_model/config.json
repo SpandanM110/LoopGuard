@@ -1,0 +1,61 @@
+{
+  "model_type": "loopguard-recovery-policy-sklearn-pipeline",
+  "architectures": [
+    "sklearn.pipeline.Pipeline(ColumnTransformer[TfidfVectorizer, StandardScaler] + HistGradientBoostingClassifier)"
+  ],
+  "framework": "scikit-learn",
+  "framework_version": "1.10.0",
+  "transformers_compatible": false,
+  "model_version": "1.2.0",
+  "artifact": "loopguard_policy_v1.joblib",
+  "artifact_sha256": "ff4f729bef16c806998b2212633f8198bcea4f41b73e7a7536eee5b7fe2e9afc",
+  "supervision": "counterfactual_outcome_supervised",
+  "task": "tabular-text-multiclass-classification",
+  "num_labels": 5,
+  "id2label": {
+    "0": "ASK_HUMAN",
+    "1": "CONTINUE",
+    "2": "REPLAN",
+    "3": "RETRY_MODIFIED",
+    "4": "SWITCH_TOOL"
+  },
+  "label2id": {
+    "ASK_HUMAN": 0,
+    "CONTINUE": 1,
+    "REPLAN": 2,
+    "RETRY_MODIFIED": 3,
+    "SWITCH_TOOL": 4
+  },
+  "runtime_action_space_note": "The LoopGuard runtime defines six recovery actions (CONTINUE, RETRY_MODIFIED, SWITCH_TOOL, REPLAN, ASK_HUMAN, STOP). STOP is enforced at the runtime SafetyController/PolicyValidator level rather than predicted as a learned class of this artifact.",
+  "features": {
+    "text_column": "text",
+    "text_format": "<task> | error=<last_error or 'none'> | risk=<last_risk_level>",
+    "numeric_columns": [
+      "repeated_action_count",
+      "identical_argument_ratio",
+      "identical_observation_ratio",
+      "unique_observation_count",
+      "progress_trend",
+      "consecutive_errors",
+      "steps_since_progress",
+      "remaining_budget",
+      "tool_switch_count",
+      "intervention_count",
+      "task_completion_signal",
+      "same_tool_different_args_count",
+      "is_destructive"
+    ]
+  },
+  "hyperparameters": {
+    "tfidf_max_features": 128,
+    "tfidf_ngram_range": [1, 2],
+    "max_iter": 150,
+    "max_depth": 6,
+    "learning_rate": 0.08,
+    "random_state": 42,
+    "runtime_confidence_threshold": 0.55
+  },
+  "source_repository": "https://github.com/SpandanM110/LoopGuard",
+  "source_commit": "8127398ccf9444d403d0bcbf7a3dd15af783d2ec",
+  "license": "apache-2.0"
+}

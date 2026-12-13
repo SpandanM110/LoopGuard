@@ -1,0 +1,53 @@
+{
+  "project": "LoopGuard",
+  "source_repository": "https://github.com/SpandanM110/LoopGuard",
+  "source_commit": "8127398ccf9444d403d0bcbf7a3dd15af783d2ec",
+  "dataset_version": "1.2.0",
+  "dataset_splits": {
+    "counterfactual_outcome_supervised": {
+      "train": {
+        "count": 1698,
+        "sha256": "faefcec11755c370bc73910e29e2563113edee3d36c32e7636c4ced6d8f54bd6"
+      },
+      "validation": {
+        "count": 342,
+        "sha256": "3304526c5b715dc815e5bc264ea856b97c418fbb1ba0a3d80b81372d72f0a7fa"
+      },
+      "test": {
+        "count": 509,
+        "sha256": "1bbda6b7eb1dab7d6d13346a0cdb297f7f5ef588f7d5ad6cce0ef0b8a77df2e7"
+      }
+    },
+    "rule_imitation_baseline": {
+      "train": {
+        "count": 1698,
+        "sha256": "b73ac58e7a4d41305f92e8cae41bf1689eee4bc81b2040f995648b0c8e5a8fe0"
+      },
+      "validation": {
+        "count": 342,
+        "sha256": "a4653afd00f883eb4405b89a786dd7e5de8d951789f27fd41b2178654ee01267"
+      },
+      "test": {
+        "count": 509,
+        "sha256": "350c910cf1034694a225993c959140722f922e04dcbb0a75d944464d69d8a5ac"
+      }
+    }
+  },
+  "model_version": "1.2.0",
+  "model_artifact": "loopguard_policy_v1.joblib",
+  "model_sha256": "ff4f729bef16c806998b2212633f8198bcea4f41b73e7a7536eee5b7fe2e9afc",
+  "learned_classes": [
+    "ASK_HUMAN",
+    "CONTINUE",
+    "REPLAN",
+    "RETRY_MODIFIED",
+    "SWITCH_TOOL"
+  ],
+  "runtime_action_space_note": "STOP is controller/validator-enforced rather than predicted by this checkpoint.",
+  "python_version": "3.12",
+  "framework": "scikit-learn",
+  "framework_version": "1.10.0",
+  "kaggle_dataset_url": "Pending",
+  "kaggle_notebook_url": "Pending",
+  "huggingface_model_url": "https://huggingface.co/SpandanM110/loopguard-recovery-policy"
+}

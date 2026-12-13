@@ -1,0 +1,54 @@
+{
+  "benchmark_scope": "synthetic_langgraph_simulator",
+  "generating_commit": "8226317feaeaa8d946214b7e3f56472936ed6f79",
+  "canonical_artifact": "benchmarks/results/p2_480_benchmark.json",
+  "total_tasks_per_config": 480,
+  "scenario_families": 12,
+  "cases_per_family": 40,
+  "seed_range": [100, 139],
+  "recovery_attribution_window": "bounded 2-step window (step, step + 2]; STOP reported separately as safe_termination_rate",
+  "configurations": {
+    "unprotected": {
+      "completed_tasks": 200,
+      "task_completion_rate_pct": 41.67,
+      "wilson_95_ci_pct": [37.34, 46.13],
+      "recovery_success_rate_pct": 0.0,
+      "wasted_tool_calls": 2580,
+      "false_intervention_rate_pct": 0.0
+    },
+    "rule_based": {
+      "completed_tasks": 400,
+      "task_completion_rate_pct": 83.33,
+      "wilson_95_ci_pct": [79.74, 86.4],
+      "recovery_success_rate_pct": 80.95,
+      "wasted_tool_calls": 860,
+      "wasted_call_reduction_pct": 66.67,
+      "false_intervention_rate_pct": 12.5
+    },
+    "rule_imitation": {
+      "completed_tasks": 400,
+      "task_completion_rate_pct": 83.33,
+      "wilson_95_ci_pct": [79.74, 86.4],
+      "recovery_success_rate_pct": 45.95,
+      "wasted_tool_calls": 1220,
+      "wasted_call_reduction_pct": 52.71,
+      "false_intervention_rate_pct": 12.5
+    },
+    "outcome_supervised": {
+      "completed_tasks": 480,
+      "task_completion_rate_pct": 100.0,
+      "wilson_95_ci_pct": [99.21, 100.0],
+      "recovery_success_rate_pct": 100.0,
+      "wasted_tool_calls": 420,
+      "wasted_call_reduction_pct": 83.72,
+      "false_intervention_rate_pct": 0.0
+    }
+  },
+  "paired_outcome_vs_rule": {
+    "both_pass": 400,
+    "only_outcome_supervised_pass": 80,
+    "only_rule_based_pass": 0,
+    "paired_tcr_diff_pp": 16.67
+  },
+  "scope_warning": "100% TCR reflects synthetic in-family simulator scenarios only (see generalization_summary.json for OOD limits)."
+}
