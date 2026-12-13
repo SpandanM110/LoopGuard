@@ -66,7 +66,7 @@ def test_real_subprocess_api_restart_and_separate_http_billing_service(tmp_path:
     p_bill = _free_port()
     p_api = _free_port()
 
-    svc_tok = "subproc-billing-svc-tok-012345"
+    svc_tok = "subproc-billing-svc-tok-0123456789ab"
     base_env = dict(os.environ)
     base_env["PYTHONPATH"] = os.getcwd()
     bill_env = {
@@ -79,8 +79,8 @@ def test_real_subprocess_api_restart_and_separate_http_billing_service(tmp_path:
         "LOOPGUARD_RUNTIME_DB": str(rt_db),
         "LOOPGUARD_BILLING_SERVICE_URL": f"http://127.0.0.1:{p_bill}",
         "LOOPGUARD_BILLING_SERVICE_TOKEN": svc_tok,
-        "LOOPGUARD_OPERATOR_TOKENS": '{"alice_admin":"subproc-tok-999"}',
-        "LOOPGUARD_APPROVAL_HMAC_SECRET": "subproc-hmac-secret-0123456789",
+        "LOOPGUARD_OPERATOR_TOKENS": '{"alice_admin":"subproc-tok-999-0123456789abcdefghij"}',
+        "LOOPGUARD_APPROVAL_HMAC_SECRET": "subproc-hmac-secret-0123456789abcdef",
         "LOOPGUARD_DISABLE_LEGACY_DEMO": "1",
         "LOOPGUARD_STRICT_STARTUP": "1",
     }
@@ -93,7 +93,7 @@ def test_real_subprocess_api_restart_and_separate_http_billing_service(tmp_path:
     )
     proc_api: subprocess.Popen[bytes] | None = None
     proc_api2: subprocess.Popen[bytes] | None = None
-    headers = {"X-Operator-Id": "alice_admin", "X-Operator-Token": "subproc-tok-999"}
+    headers = {"X-Operator-Id": "alice_admin", "X-Operator-Token": "subproc-tok-999-0123456789abcdefghij"}
     try:
         _wait_http_ok(f"http://127.0.0.1:{p_bill}/health")
 
@@ -228,7 +228,7 @@ def test_independent_langgraph_agent_over_http_network_timeout_and_refusal(tmp_p
     p_bill = _free_port()
     dead_port = _free_port()
 
-    svc_tok = "lg-ext-billing-svc-tok-012345"
+    svc_tok = "lg-ext-billing-svc-tok-0123456789abc"
     env = {
         **os.environ,
         "PYTHONPATH": os.getcwd(),
@@ -291,7 +291,7 @@ def test_independent_langgraph_agent_over_http_network_timeout_and_refusal(tmp_p
             production_mode=True,
             use_human_interrupt=True,
             approval_ttl_seconds=120.0,
-            approval_hmac_secret="http-graph-hmac-secret-012345",
+            approval_hmac_secret="http-graph-hmac-secret-0123456789abc",
             strict_arg_types=True,
             durable_db_path=rt_db,
         )
@@ -354,7 +354,7 @@ def test_independent_langgraph_agent_over_http_network_timeout_and_refusal(tmp_p
             production_mode=True,
             use_human_interrupt=True,
             approval_ttl_seconds=120.0,
-            approval_hmac_secret="http-graph-hmac-secret-012345",
+            approval_hmac_secret="http-graph-hmac-secret-0123456789abc",
             strict_arg_types=True,
             durable_db_path=rt_db,
         )
@@ -385,9 +385,11 @@ def test_independent_langgraph_agent_over_http_network_timeout_and_refusal(tmp_p
 
 
 def test_billing_http_service_auth_and_compose_hardening(tmp_path: Path) -> None:
-    """NEW-09 / LG-25 / LG-27: Billing X-Service-Token fail-closed auth and Compose host/dashboard hardening."""
+    """NEW-09 / LG-25 / LG-27 / LG-34: Billing auth and Compose loopback/dashboard hardening."""
     compose_prod = Path("docker-compose.yml").read_text(encoding="utf-8")
     assert "8001:8001" not in compose_prod
+    assert "127.0.0.1:8000:8000" in compose_prod
+    assert 'ports:\n      - "8000:8000"' not in compose_prod
     assert "127.0.0.1:8501:8501" in compose_prod
     assert 'ports:\n      - "8501:8501"' not in compose_prod
     assert "LOOPGUARD_ALLOW_HOSTED_POLICY=false" in compose_prod
@@ -515,8 +517,8 @@ def test_billing_http_service_auth_and_compose_hardening(tmp_path: Path) -> None
             {
                 "LOOPGUARD_RUNTIME_DB": str(rt_db),
                 "LOOPGUARD_BILLING_SERVICE_URL": f"http://127.0.0.1:{p_bill}",
-                "LOOPGUARD_OPERATOR_TOKENS": '{"alice_admin":"subproc-tok-999"}',
-                "LOOPGUARD_APPROVAL_HMAC_SECRET": "subproc-hmac-secret-0123456789",
+                "LOOPGUARD_OPERATOR_TOKENS": '{"alice_admin":"subproc-tok-999-0123456789abcdefghij"}',
+                "LOOPGUARD_APPROVAL_HMAC_SECRET": "subproc-hmac-secret-0123456789abcdef",
                 "LOOPGUARD_DISABLE_LEGACY_DEMO": "1",
             }
         )
@@ -547,7 +549,7 @@ def test_graceful_sigterm_shutdown_and_client_disconnect_preservation(tmp_path: 
     p_bill = _free_port()
     p_api1 = _free_port()
     p_api2 = _free_port()
-    svc_tok = "sigterm-billing-svc-tok-012345"
+    svc_tok = "sigterm-billing-svc-tok-0123456789ab"
 
     base_env = dict(os.environ)
     base_env["PYTHONPATH"] = os.getcwd()
@@ -557,12 +559,12 @@ def test_graceful_sigterm_shutdown_and_client_disconnect_preservation(tmp_path: 
         "LOOPGUARD_RUNTIME_DB": str(rt_db),
         "LOOPGUARD_BILLING_SERVICE_URL": f"http://127.0.0.1:{p_bill}",
         "LOOPGUARD_BILLING_SERVICE_TOKEN": svc_tok,
-        "LOOPGUARD_OPERATOR_TOKENS": '{"alice_admin":"sigterm-op-tok"}',
-        "LOOPGUARD_APPROVAL_HMAC_SECRET": "sigterm-hmac-secret-0123456",
+        "LOOPGUARD_OPERATOR_TOKENS": '{"alice_admin":"sigterm-op-tok-0123456789abcdefghijk"}',
+        "LOOPGUARD_APPROVAL_HMAC_SECRET": "sigterm-hmac-secret-0123456789abcdef",
         "LOOPGUARD_DISABLE_LEGACY_DEMO": "1",
         "LOOPGUARD_STRICT_STARTUP": "1",
     }
-    headers = {"X-Operator-Id": "alice_admin", "X-Operator-Token": "sigterm-op-tok"}
+    headers = {"X-Operator-Id": "alice_admin", "X-Operator-Token": "sigterm-op-tok-0123456789abcdefghijk"}
     proc_bill = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "examples.billing_http_service:app", "--host", "127.0.0.1", "--port", str(p_bill)],
         env=bill_env,
@@ -598,7 +600,7 @@ def test_graceful_sigterm_shutdown_and_client_disconnect_preservation(tmp_path: 
                 f"Host: 127.0.0.1:{p_api1}\r\n"
                 f"Content-Type: application/json\r\n"
                 f"X-Operator-Id: alice_admin\r\n"
-                f"X-Operator-Token: sigterm-op-tok\r\n"
+                f"X-Operator-Token: sigterm-op-tok-0123456789abcdefghijk\r\n"
                 f"Content-Length: {len(body_bytes)}\r\n"
                 f"Connection: close\r\n\r\n"
             ).encode("utf-8") + body_bytes
@@ -657,6 +659,164 @@ def test_graceful_sigterm_shutdown_and_client_disconnect_preservation(tmp_path: 
             ]
     finally:
         for p in (proc_api2, proc_api1, proc_bill):
+            if p is not None and p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+
+
+def test_api_loopback_binding_and_reverse_proxy_forwarding(tmp_path: Path) -> None:
+    """LG-34: Compose binds API/dashboard strictly to 127.0.0.1 while a TLS reverse proxy forwards authenticated traffic."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    compose_raw = Path("docker-compose.yml").read_text(encoding="utf-8")
+    assert '127.0.0.1:8000:8000' in compose_raw
+    assert 'ports:\n      - "8000:8000"' not in compose_raw
+    assert '127.0.0.1:8501:8501' in compose_raw
+    assert '8001:8001' not in compose_raw
+
+    bill_db = tmp_path / "lg34_bill.db"
+    rt_db = tmp_path / "lg34_rt.db"
+    p_bill = _free_port()
+    p_api = _free_port()
+    p_proxy = _free_port()
+
+    svc_tok = "lg34-billing-svc-token-0123456789abcd"
+    op_tok = "lg34-operator-token-0123456789abcdefg"
+    hmac_sec = "lg34-approval-hmac-sec-0123456789abcd"
+
+    base_env = {**os.environ, "PYTHONPATH": os.getcwd()}
+    bill_env = {**base_env, "LOOPGUARD_BILLING_DB": str(bill_db), "LOOPGUARD_BILLING_SERVICE_TOKEN": svc_tok}
+    api_env = {
+        **base_env,
+        "LOOPGUARD_RUNTIME_DB": str(rt_db),
+        "LOOPGUARD_BILLING_SERVICE_URL": f"http://127.0.0.1:{p_bill}",
+        "LOOPGUARD_BILLING_SERVICE_TOKEN": svc_tok,
+        "LOOPGUARD_OPERATOR_TOKENS": json.dumps({"alice_admin": op_tok}),
+        "LOOPGUARD_APPROVAL_HMAC_SECRET": hmac_sec,
+        "LOOPGUARD_DISABLE_LEGACY_DEMO": "1",
+        "LOOPGUARD_STRICT_STARTUP": "1",
+    }
+
+    proc_bill = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "examples.billing_http_service:app", "--host", "127.0.0.1", "--port", str(p_bill)],
+        env=bill_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    proc_api: subprocess.Popen[bytes] | None = None
+    proxy_srv: ThreadingHTTPServer | None = None
+    try:
+        _wait_http_ok(f"http://127.0.0.1:{p_bill}/health")
+        proc_api = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(p_api)],
+            env=api_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        _wait_http_ok(f"http://127.0.0.1:{p_api}/api/v1/health/ready", timeout=25.0)
+
+        # Verify non-loopback local IP (if distinct from 127.0.0.1) refuses direct access to loopback-bound API & billing
+        non_loopback_ips: set[str] = set()
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                ip = str(info[4][0])
+                if not ip.startswith("127."):
+                    non_loopback_ips.add(ip)
+        except OSError:
+            pass
+        for ext_ip in non_loopback_ips:
+            for target_port in (p_api, p_bill):
+                try:
+                    with socket.create_connection((ext_ip, target_port), timeout=1.0):
+                        raise AssertionError(f"Expected connection refusal on non-loopback {ext_ip}:{target_port}")
+                except OSError:
+                    pass
+
+        class _TLSProxySimulator(BaseHTTPRequestHandler):
+            def _forward(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                body = self.rfile.read(length) if length > 0 else None
+                fwd_headers = {
+                    k: v
+                    for k, v in self.headers.items()
+                    if k.lower() not in {"host", "content-length", "connection"}
+                }
+                fwd_headers["X-Forwarded-Proto"] = "https"
+                fwd_headers["X-Forwarded-For"] = "203.0.113.10"
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{p_api}{self.path}",
+                    data=body,
+                    headers=fwd_headers,
+                    method=self.command,
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=5.0) as resp:
+                        raw = resp.read()
+                        self.send_response(resp.status)
+                        self.send_header("Content-Type", resp.headers.get("Content-Type", "application/json"))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                except urllib.error.HTTPError as exc:
+                    raw = exc.read()
+                    self.send_response(exc.code)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            def do_GET(self) -> None:  # noqa: N802
+                self._forward()
+
+            def do_POST(self) -> None:  # noqa: N802
+                self._forward()
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+        proxy_srv = ThreadingHTTPServer(("127.0.0.1", p_proxy), _TLSProxySimulator)
+        threading.Thread(target=proxy_srv.serve_forever, daemon=True).start()
+
+        # 1. Proxied readiness probe returns 200 without leaking secrets
+        rdy_code, rdy_body = _http_json("GET", f"http://127.0.0.1:{p_proxy}/api/v1/health/ready")
+        assert rdy_code == 200
+        assert rdy_body["ready"] is True
+
+        # 2. Unauthenticated proxied /api/v1/* request fails closed (401)
+        unauth_code, _ = _http_json(
+            "POST",
+            f"http://127.0.0.1:{p_proxy}/api/v1/tasks/execute",
+            payload={"task_id": "px_unauth", "task": "Fetch", "mode": "stuck_loop"},
+        )
+        assert unauth_code == 401
+
+        # 3. Legacy /scenarios through proxy stays 403
+        leg_code, _ = _http_json("GET", f"http://127.0.0.1:{p_proxy}/scenarios")
+        assert leg_code == 403
+
+        # 4. Authenticated proxied request succeeds
+        ok_code, ok_body = _http_json(
+            "POST",
+            f"http://127.0.0.1:{p_proxy}/api/v1/tasks/execute",
+            payload={
+                "task_id": "px_ok_1",
+                "task": "Fetch cust_alpha invoices",
+                "mode": "stuck_loop",
+                "account_id": "cust_alpha",
+                "max_budget": 6,
+            },
+            headers={"X-Operator-Id": "alice_admin", "X-Operator-Token": op_tok},
+        )
+        assert ok_code == 200
+        assert ok_body["completed"] is True
+        assert svc_tok not in json.dumps(ok_body) and op_tok not in json.dumps(ok_body) and hmac_sec not in json.dumps(ok_body)
+    finally:
+        if proxy_srv is not None:
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+        for p in (proc_api, proc_bill):
             if p is not None and p.poll() is None:
                 p.terminate()
                 try:

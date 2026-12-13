@@ -46,11 +46,11 @@ def test_independent_agent_and_service_recovery_through_api(tmp_path) -> None:
     container = RuntimeServiceContainer(
         runtime_db_path=rt_db,
         billing_db_path=bill_db,
-        operator_tokens={"alice_admin": "api-secret-tok"},
-        approval_hmac_secret="api-hmac-secret-999999",
+        operator_tokens={"alice_admin": "api-secret-tok-0123456789abcdefgh"},
+        approval_hmac_secret="api-hmac-secret-9999990123456789ab",
     )
     configure_runtime_container(container)
-    headers = {"X-Operator-Id": "alice_admin", "X-Operator-Token": "api-secret-tok"}
+    headers = {"X-Operator-Id": "alice_admin", "X-Operator-Token": "api-secret-tok-0123456789abcdefgh"}
     try:
         # 1. Stuck pagination loop -> RETRY_MODIFIED recovers to page 2
         stuck = client.post(
@@ -121,8 +121,8 @@ def test_api_authentication_authorization_and_error_contracts(tmp_path) -> None:
     container = RuntimeServiceContainer(
         runtime_db_path=tmp_path / "auth_rt.db",
         billing_db_path=tmp_path / "auth_bill.db",
-        operator_tokens={"alice_admin": "valid-tok-123"},
-        approval_hmac_secret="api-auth-hmac-secret-1234",
+        operator_tokens={"alice_admin": "valid-tok-123-0123456789abcdefghij"},
+        approval_hmac_secret="api-auth-hmac-secret-1234567890abcd",
     )
     configure_runtime_container(container)
     try:
@@ -131,7 +131,7 @@ def test_api_authentication_authorization_and_error_contracts(tmp_path) -> None:
         # Unauthorized operator -> 403
         r_403 = client.get(
             "/api/v1/approvals/pending/missing_1",
-            headers={"X-Operator-Id": "eve_unauth", "X-Operator-Token": "valid-tok-123"},
+            headers={"X-Operator-Id": "eve_unauth", "X-Operator-Token": "valid-tok-123-0123456789abcdefghij"},
         )
         assert r_403.status_code == 403
         # Wrong token -> 401 and secret not leaked
@@ -140,11 +140,11 @@ def test_api_authentication_authorization_and_error_contracts(tmp_path) -> None:
             headers={"X-Operator-Id": "alice_admin", "X-Operator-Token": "wrong-tok"},
         )
         assert r_401.status_code == 401
-        assert "valid-tok-123" not in r_401.text
+        assert "valid-tok-123-0123456789abcdefghij" not in r_401.text
         # Missing session -> 404
         r_404 = client.post(
             "/api/v1/approvals/does_not_exist/resume",
-            headers={"X-Operator-Id": "alice_admin", "X-Operator-Token": "valid-tok-123"},
+            headers={"X-Operator-Id": "alice_admin", "X-Operator-Token": "valid-tok-123-0123456789abcdefghij"},
             json={"approved": True},
         )
         assert r_404.status_code == 404
@@ -159,8 +159,8 @@ def test_full_api_approval_lifecycle_across_restart_and_kill_switch(tmp_path) ->
 
     rt_db = tmp_path / "life_rt.db"
     bill_db = tmp_path / "life_bill.db"
-    secret_tok = "prod-api-tok-777"
-    hmac_sec = "prod-api-hmac-secret-7777"
+    secret_tok = "prod-api-tok-777-0123456789abcdefgh"
+    hmac_sec = "prod-api-hmac-secret-77770123456789"
     headers = {"X-Operator-Id": "alice_admin", "X-Operator-Token": secret_tok}
 
     def _mk_container() -> RuntimeServiceContainer:
@@ -291,8 +291,8 @@ def test_liveness_readiness_separation_and_legacy_demo_isolation(tmp_path, monke
     container = RuntimeServiceContainer(
         runtime_db_path=tmp_path / "ready_rt.db",
         billing_db_path=tmp_path / "ready_bill.db",
-        operator_tokens={"alice_admin": "strong-prod-tok"},
-        approval_hmac_secret="strong-prod-hmac-secret-1234",
+        operator_tokens={"alice_admin": "strong-prod-tok-0123456789abcdefghi"},
+        approval_hmac_secret="strong-prod-hmac-secret-1234567890a",
     )
     configure_runtime_container(container)
     try:
@@ -338,12 +338,12 @@ def test_api_duplicate_task_conflict_and_idempotent_replay(tmp_path) -> None:
 
     rt_db = tmp_path / "dup_rt.db"
     bill_db = tmp_path / "dup_bill.db"
-    headers = {"X-Operator-Id": "alice_admin", "X-Operator-Token": "dup-tok-123"}
+    headers = {"X-Operator-Id": "alice_admin", "X-Operator-Token": "dup-tok-123-0123456789abcdefghijklm"}
     container = RuntimeServiceContainer(
         runtime_db_path=rt_db,
         billing_db_path=bill_db,
-        operator_tokens={"alice_admin": "dup-tok-123"},
-        approval_hmac_secret="dup-hmac-secret-0123456789",
+        operator_tokens={"alice_admin": "dup-tok-123-0123456789abcdefghijklm"},
+        approval_hmac_secret="dup-hmac-secret-0123456789abcdefgh",
     )
     configure_runtime_container(container)
     try:
@@ -417,8 +417,8 @@ def test_api_approval_rejection_matrix_and_kill_switch_parity(tmp_path) -> None:
 
     rt_db = tmp_path / "par_rt.db"
     bill_db = tmp_path / "par_bill.db"
-    tok = "parity-op-secret-0123"
-    hmac_sec = "parity-hmac-secret-012345"
+    tok = "parity-op-secret-0123456789abcdefgh"
+    hmac_sec = "parity-hmac-secret-0123456789abcdef"
     headers = {"X-Operator-Id": "alice_admin", "X-Operator-Token": tok}
 
     def _mk(secret: str | None = hmac_sec) -> RuntimeServiceContainer:

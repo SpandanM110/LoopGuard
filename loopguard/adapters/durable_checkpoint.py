@@ -37,6 +37,66 @@ def parse_persisted_expiry(value: Any) -> tuple[bool, float | None]:
     return True, parsed
 
 
+MIN_PRODUCTION_CREDENTIAL_BYTES = 32
+
+_PLACEHOLDER_PREFIXES = (
+    "replace-with-",
+    "replace_",
+    "your_",
+    "your-",
+    "changeme",
+    "placeholder",
+    "example-",
+)
+_WEAK_EXACT_SECRETS = {
+    "secret",
+    "password",
+    "changeme",
+    "placeholder",
+    "example",
+    "dummy",
+    "test",
+    "admin",
+    "token",
+}
+
+
+def is_placeholder_secret(val: str | bytes) -> bool:
+    """Return True when a credential is empty, a known weak literal, or uses a placeholder prefix."""
+    if isinstance(val, bytes):
+        low = val.decode("utf-8", errors="ignore").strip().lower()
+    else:
+        low = str(val).strip().lower()
+    return (
+        (not low)
+        or (low in _WEAK_EXACT_SECRETS)
+        or any(low.startswith(p) for p in _PLACEHOLDER_PREFIXES)
+    )
+
+
+def validate_production_credential(
+    value: str | bytes | None,
+    *,
+    name: str,
+    min_bytes: int = MIN_PRODUCTION_CREDENTIAL_BYTES,
+) -> bytes:
+    """Validate a production credential, failing closed on empty/placeholder/weak/short values without leaking secrets."""
+    if value is None:
+        raise ValueError(f"{name} is required and must be at least {min_bytes} non-placeholder bytes")
+    if isinstance(value, bytes):
+        raw_bytes = value
+        if not raw_bytes or is_placeholder_secret(raw_bytes):
+            raise ValueError(f"{name} must be a non-placeholder credential (at least {min_bytes} bytes)")
+    else:
+        stripped = str(value).strip()
+        if not stripped or is_placeholder_secret(stripped):
+            raise ValueError(f"{name} must be a non-placeholder credential (at least {min_bytes} bytes)")
+        raw_bytes = stripped.encode("utf-8")
+    if len(raw_bytes) < min_bytes:
+        raise ValueError(f"{name} must be at least {min_bytes} bytes")
+    return raw_bytes
+
+
 _SENSITIVE_AUDIT_KEYS = (
     "secret",
     "password",

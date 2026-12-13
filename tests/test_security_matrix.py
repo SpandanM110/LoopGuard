@@ -1387,7 +1387,7 @@ def test_approval_hmac_integrity_blocks_forged_or_missing_signature(tmp_path: Pa
             production_mode=True,
             use_human_interrupt=True,
             durable_db_path=runtime_db,
-            approval_hmac_secret="super-secret-hmac-key",
+            approval_hmac_secret="super-secret-hmac-key-0123456789abcd",
         )
 
     runner = _mk_runner()
@@ -1456,7 +1456,7 @@ def test_hmac_with_shortened_ttl_override_executes_once_and_rejects_expired(tmp_
     saver = SQLiteCheckpointSaver(runtime_db)
     exec_calls: list[dict[str, Any]] = []
 
-    with pytest.raises(ValueError, match="at least 16 bytes"):
+    with pytest.raises(ValueError, match="at least 32 bytes"):
         LoopGuardLangGraphRunner(approval_hmac_secret="short")
 
     class _Agent:
@@ -1487,7 +1487,7 @@ def test_hmac_with_shortened_ttl_override_executes_once_and_rejects_expired(tmp_
             use_human_interrupt=True,
             approval_ttl_seconds=ttl,
             durable_db_path=runtime_db,
-            approval_hmac_secret="super-secret-hmac-key",
+            approval_hmac_secret="super-secret-hmac-key-0123456789abcd",
         )
 
     # 1. Created with 300s signed expiry; resumed with shortened 5.0s override -> HMAC passes and executes once
@@ -1605,7 +1605,7 @@ def test_signed_approval_restart_without_secret_fails_closed(tmp_path: Path) -> 
         )
 
     # 1. Signed approval created with secret, then restarted runner WITHOUT secret attempts resume
-    signed_runner = _mk_runner("super-secret-hmac-key")
+    signed_runner = _mk_runner("super-secret-hmac-key-0123456789abcd")
     signed_runner.run(
         task_id="dg_signed_1",
         task="Purge acc_dg",
@@ -1634,7 +1634,7 @@ def test_signed_approval_restart_without_secret_fails_closed(tmp_path: Path) -> 
     assert saver.get_highest_fencing_generation("acc_dg") == 0
 
     # LG-03: Recover the preserved pending session once the HMAC secret is configured
-    res_recovered = _mk_runner("super-secret-hmac-key").resume(
+    res_recovered = _mk_runner("super-secret-hmac-key-0123456789abcd").resume(
         "dg_signed_1",
         True,
         agent=_Agent(),
@@ -1892,7 +1892,7 @@ def test_approval_clock_jump_forward_and_backward_behavior(
             production_mode=True,
             use_human_interrupt=True,
             approval_ttl_seconds=10.0,
-            approval_hmac_secret="clock-test-hmac-secret-123",
+            approval_hmac_secret="clock-test-hmac-secret-1234567890abc",
             durable_db_path=db_file,
         )
 
@@ -2320,7 +2320,7 @@ def test_kill_switch_on_resume_crash_recovery_and_no_secret_leakage(tmp_path: Pa
     db_file = str(tmp_path / "lg13_lg16.db")
     saver = SQLiteCheckpointSaver(db_file)
     secret_hmac = "very-sensitive-hmac-secret-987654"
-    secret_tok = "ultra-secret-operator-token-xyz"
+    secret_tok = "ultra-secret-operator-token-xyz0"
     exec_calls: list[str] = []
 
     class _Agent:
@@ -2660,8 +2660,8 @@ def test_production_env_template_and_strict_startup_fail_closed(monkeypatch) -> 
     # Strict startup rejects legacy demo enabled even if valid secrets are set
     monkeypatch.setenv("LOOPGUARD_STRICT_STARTUP", "1")
     monkeypatch.setenv("LOOPGUARD_DISABLE_LEGACY_DEMO", "0")
-    monkeypatch.setenv("LOOPGUARD_OPERATOR_TOKENS", '{"alice_admin":"strong-op-token-123456"}')
-    monkeypatch.setenv("LOOPGUARD_APPROVAL_HMAC_SECRET", "strong-hmac-secret-0123456789")
+    monkeypatch.setenv("LOOPGUARD_OPERATOR_TOKENS", '{"alice_admin":"strong-op-token-1234567890abcdefghij"}')
+    monkeypatch.setenv("LOOPGUARD_APPROVAL_HMAC_SECRET", "strong-hmac-secret-0123456789abcdefg")
 
     async def _run_lifespan() -> None:
         async with _lifespan(api_app):
@@ -2669,6 +2669,127 @@ def test_production_env_template_and_strict_startup_fail_closed(monkeypatch) -> 
 
     with pytest.raises(RuntimeError, match="LOOPGUARD_DISABLE_LEGACY_DEMO=1"):
         asyncio.run(_run_lifespan())
+    configure_runtime_container(None)
+
+
+def test_unified_32_byte_production_credential_policy(tmp_path: Path, monkeypatch: Any) -> None:
+    """LG-33: Enforce unified >= 32 non-placeholder bytes across operator tokens, HMAC secret, and billing token."""
+    import asyncio
+    import pytest
+    from fastapi import HTTPException
+    from fastapi.testclient import TestClient
+
+    from app.main import (
+        RuntimeServiceContainer,
+        _lifespan as api_lifespan,
+        app as api_app,
+        configure_runtime_container,
+        get_runtime_container,
+    )
+    from examples.billing_http_service import (
+        _lifespan as billing_lifespan,
+        _validate_billing_token_config,
+        app as billing_app,
+    )
+
+    valid_op = "op-token-32bytes-0123456789abcdef"  # 33 bytes
+    valid_hmac = "hmac-sec-32bytes-0123456789abcdef"  # 33 bytes
+    valid_bill = "bill-tok-32bytes-0123456789abcdef"  # 33 bytes
+    short_31 = "s" * 31
+    short_op_25 = "short-op-token-under-32b0"
+    placeholder_long = "replace-with-very-long-placeholder-secret-0123456789"
+
+    async def _start_api() -> None:
+        async with api_lifespan(api_app):
+            pass
+
+    async def _start_billing() -> None:
+        async with billing_lifespan(billing_app):
+            pass
+
+    configure_runtime_container(None)
+    monkeypatch.setenv("LOOPGUARD_STRICT_STARTUP", "1")
+    monkeypatch.setenv("LOOPGUARD_DISABLE_LEGACY_DEMO", "1")
+    monkeypatch.setenv("LOOPGUARD_RUNTIME_DB", str(tmp_path / "lg33_rt.db"))
+    monkeypatch.setenv("LOOPGUARD_BILLING_DB", str(tmp_path / "lg33_bill.db"))
+    monkeypatch.delenv("LOOPGUARD_BILLING_SERVICE_URL", raising=False)
+    monkeypatch.delenv("LOOPGUARD_BILLING_SERVICE_TOKEN", raising=False)
+
+    # 1. Missing operator tokens rejected cleanly before runtime availability
+    monkeypatch.delenv("LOOPGUARD_OPERATOR_TOKENS", raising=False)
+    monkeypatch.setenv("LOOPGUARD_APPROVAL_HMAC_SECRET", valid_hmac)
+    with pytest.raises(HTTPException) as e_missing_op:
+        get_runtime_container()
+    assert e_missing_op.value.status_code == 503
+    assert valid_hmac not in e_missing_op.value.detail
+
+    # 2 & 3. Placeholder / weak exact / < 32-byte (including whitespace-padded) operator tokens rejected without leaking token
+    for bad_op in (placeholder_long, "secret", short_op_25, short_31, "   " + "x" * 30 + "   "):
+        monkeypatch.setenv("LOOPGUARD_OPERATOR_TOKENS", f'{{"alice_admin":"{bad_op}"}}')
+        monkeypatch.setenv("LOOPGUARD_APPROVAL_HMAC_SECRET", valid_hmac)
+        with pytest.raises(HTTPException) as e_op:
+            get_runtime_container()
+        assert e_op.value.status_code == 503
+        assert bad_op.strip() not in e_op.value.detail
+        with pytest.raises(HTTPException):
+            asyncio.run(_start_api())
+        with pytest.raises(ValueError) as e_ctor:
+            RuntimeServiceContainer(
+                runtime_db_path=tmp_path / "c.db",
+                billing_db_path=tmp_path / "b.db",
+                operator_tokens={"alice_admin": bad_op},
+                approval_hmac_secret=valid_hmac,
+            )
+        assert bad_op.strip() not in str(e_ctor.value)
+
+    # 4 & 5. Missing/placeholder/weak/<32-byte approval HMAC secret rejected in API & runner
+    monkeypatch.setenv("LOOPGUARD_OPERATOR_TOKENS", f'{{"alice_admin":"{valid_op}"}}')
+    for bad_hmac in ("", placeholder_long, "password", short_31):
+        monkeypatch.setenv("LOOPGUARD_APPROVAL_HMAC_SECRET", bad_hmac)
+        with pytest.raises(HTTPException) as e_hm:
+            get_runtime_container()
+        assert e_hm.value.status_code == 503
+        if bad_hmac:
+            assert bad_hmac not in e_hm.value.detail
+        with pytest.raises(HTTPException):
+            asyncio.run(_start_api())
+        with pytest.raises(ValueError):
+            LoopGuardLangGraphRunner(approval_hmac_secret=bad_hmac)
+
+    # 6 & 7. Remote billing token (<32, placeholder, empty, weak) rejected in API and billing service
+    monkeypatch.setenv("LOOPGUARD_APPROVAL_HMAC_SECRET", valid_hmac)
+    monkeypatch.setenv("LOOPGUARD_BILLING_SERVICE_URL", "http://billing:8001")
+    for bad_bill in ("", placeholder_long, "token", short_31):
+        monkeypatch.setenv("LOOPGUARD_BILLING_SERVICE_TOKEN", bad_bill)
+        with pytest.raises(HTTPException) as e_b_api:
+            get_runtime_container()
+        assert e_b_api.value.status_code == 503
+        if bad_bill:
+            assert bad_bill not in e_b_api.value.detail
+        with pytest.raises(RuntimeError) as e_b_svc:
+            _validate_billing_token_config()
+        if bad_bill:
+            assert bad_bill not in str(e_b_svc.value)
+        with pytest.raises(RuntimeError):
+            asyncio.run(_start_billing())
+
+    # 8. Readiness returns 503 and does not leak short secret material
+    monkeypatch.setenv("LOOPGUARD_BILLING_SERVICE_TOKEN", short_op_25)
+    client_api = TestClient(api_app)
+    r_503 = client_api.get("/api/v1/health/ready")
+    assert r_503.status_code == 503
+    assert short_op_25 not in r_503.text and valid_op not in r_503.text and valid_hmac not in r_503.text
+
+    # 9. Valid >= 32-byte credentials pass strict startup for API and billing service
+    monkeypatch.setenv("LOOPGUARD_BILLING_SERVICE_TOKEN", valid_bill)
+    asyncio.run(_start_api())
+    asyncio.run(_start_billing())
+    container = get_runtime_container()
+    assert container.operator_tokens == {"alice_admin": valid_op}
+    assert container.billing_service_token == valid_bill
+    assert _validate_billing_token_config() == valid_bill
+
+    # 10. Clean up global singleton
     configure_runtime_container(None)
 
 

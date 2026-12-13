@@ -75,12 +75,12 @@ def run_demo() -> None:
             "LOOPGUARD_RUNTIME_DB": str(rt_db),
             "LOOPGUARD_BILLING_SERVICE_URL": f"http://127.0.0.1:{p_bill}",
             "LOOPGUARD_BILLING_SERVICE_TOKEN": demo_svc_token,
-            "LOOPGUARD_OPERATOR_TOKENS": '{"alice_admin":"demo-op-token"}',
+            "LOOPGUARD_OPERATOR_TOKENS": '{"alice_admin":"demo-op-token-for-hackathon-demo-32"}',
             "LOOPGUARD_APPROVAL_HMAC_SECRET": "demo-approval-hmac-secret-0123456",
             "LOOPGUARD_DISABLE_LEGACY_DEMO": "1",
             "LOOPGUARD_STRICT_STARTUP": "1",
         }
-        headers = {"X-Operator-Id": "alice_admin", "X-Operator-Token": "demo-op-token"}
+        headers = {"X-Operator-Id": "alice_admin", "X-Operator-Token": "demo-op-token-for-hackathon-demo-32"}
 
         proc_bill = subprocess.Popen(
             [sys.executable, "-m", "uvicorn", "examples.billing_http_service:app", "--host", "127.0.0.1", "--port", str(p_bill)],

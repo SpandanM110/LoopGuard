@@ -175,7 +175,7 @@ def _mk_prod_runner(rt_db: str) -> LoopGuardLangGraphRunner:
         production_mode=True,
         use_human_interrupt=True,
         approval_ttl_seconds=120.0,
-        approval_hmac_secret="matrix-hmac-secret-0123456789",
+        approval_hmac_secret="matrix-hmac-secret-0123456789abcdefg",
         strict_arg_types=True,
         durable_db_path=rt_db,
     )

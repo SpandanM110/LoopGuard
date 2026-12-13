@@ -46,8 +46,8 @@ Create a local gitignored `.env` starting from [`.env.production.example`](.env.
 ```powershell
 Copy-Item .env.production.example .env
 
-# Generate strong random credentials (>= 32 random bytes each) and paste into .env:
-python -c "import secrets; print('HMAC=', secrets.token_hex(32)); print('OP=', secrets.token_hex(24)); print('SVC=', secrets.token_hex(32))"
+# Generate strong random credentials (>= 32 non-placeholder bytes each) and paste into .env:
+python -c "import secrets; print('HMAC=', secrets.token_hex(32)); print('OP=', secrets.token_hex(32)); print('SVC=', secrets.token_hex(32))"
 
 # 4. Validate Compose configs (safe without leaking interpolated secrets)
 docker compose config --no-interpolate --quiet
@@ -69,7 +69,7 @@ Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8501/_stcore/health
 Expected topology invariants:
 - `billing` is healthy on internal network only (no host port bound on `127.0.0.1:8001` without `docker-compose.dev.yml`).
 - `dashboard` binds strictly to `127.0.0.1:8501:8501` and shares neither `.env` nor SQLite volumes with `api` / `billing`.
-- `api` binds `8000` (deploy behind TLS-terminating reverse proxy with rate/body limits in remote environments; see [`SECURITY.md`](SECURITY.md)).
+- `api` binds strictly to `127.0.0.1:8000:8000` (non-loopback interfaces cannot reach `:8000` directly; deploy behind a TLS-terminating reverse proxy with rate/body limits for remote ingress; see [`SECURITY.md`](SECURITY.md)).
 
 ---
 

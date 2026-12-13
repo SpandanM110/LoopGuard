@@ -21,7 +21,11 @@ from examples.independent_agent import (
     IndependentBillingService,
     IndependentSupportAgent,
 )
-from loopguard.adapters.durable_checkpoint import SQLiteCheckpointSaver
+from loopguard.adapters.durable_checkpoint import (
+    SQLiteCheckpointSaver,
+    is_placeholder_secret,
+    validate_production_credential,
+)
 from loopguard.adapters.langgraph_adapter import LoopGuardLangGraphRunner
 from loopguard.features.extractor import FeatureExtractor
 from loopguard.policy.model_policy import LearnedModelPolicy
@@ -219,18 +223,27 @@ class RuntimeServiceContainer:
         self.billing_service_token = (
             billing_service_token or os.getenv("LOOPGUARD_BILLING_SERVICE_TOKEN", "").strip()
         ) or None
-        if self.billing_service_url and (
-            not self.billing_service_token
-            or _is_placeholder_secret(self.billing_service_token)
-            or len(self.billing_service_token.encode("utf-8")) < 16
-        ):
-            raise ValueError(
-                "LOOPGUARD_BILLING_SERVICE_TOKEN (>= 16 non-placeholder bytes) is required when billing_service_url is set"
+        if self.billing_service_url:
+            validate_production_credential(
+                self.billing_service_token,
+                name="LOOPGUARD_BILLING_SERVICE_TOKEN",
             )
+        if not isinstance(operator_tokens, dict) or not operator_tokens:
+            raise ValueError("LOOPGUARD_OPERATOR_TOKENS must be a non-empty mapping")
+        validated_tokens: dict[str, str] = {}
+        for op_id, tok in operator_tokens.items():
+            op_key = str(op_id).strip()
+            if not op_key:
+                raise ValueError("Operator ID in LOOPGUARD_OPERATOR_TOKENS must be non-empty")
+            if not isinstance(tok, str):
+                raise ValueError(f"Operator token for '{op_key}' must be a string")
+            validate_production_credential(tok, name=f"LOOPGUARD_OPERATOR_TOKENS[{op_key!r}]")
+            validated_tokens[op_key] = tok.strip()
+        validate_production_credential(approval_hmac_secret, name="LOOPGUARD_APPROVAL_HMAC_SECRET")
         self.billing_db_path: str | None = (
             None if self.billing_service_url else str(billing_db_path or "data/billing_service.db")
         )
-        self.operator_tokens = dict(operator_tokens)
+        self.operator_tokens = validated_tokens
         self.billing_service: IndependentBillingService | None = (
             IndependentBillingService(self.billing_db_path) if self.billing_db_path is not None else None
         )
@@ -303,14 +316,6 @@ class RuntimeServiceContainer:
 
 _runtime_container: RuntimeServiceContainer | None = None
 
-_PLACEHOLDER_PREFIXES = ("replace-with-", "replace_", "your_", "your-", "changeme", "placeholder", "example-")
-_WEAK_EXACT_SECRETS = {"secret", "password", "changeme", "placeholder", "example", "dummy", "test", "admin", "token"}
-
-
-def _is_placeholder_secret(val: str) -> bool:
-    low = val.strip().lower()
-    return (not low) or (low in _WEAK_EXACT_SECRETS) or any(low.startswith(p) for p in _PLACEHOLDER_PREFIXES)
-
 
 def configure_runtime_container(container: RuntimeServiceContainer | None) -> None:
     """Configure or reset the active durable runtime container (used by server startup and tests)."""
@@ -326,46 +331,54 @@ def get_runtime_container() -> RuntimeServiceContainer:
 
     raw_tokens = os.getenv("LOOPGUARD_OPERATOR_TOKENS", "").strip()
     hmac_secret = os.getenv("LOOPGUARD_APPROVAL_HMAC_SECRET", "").strip()
-    if _is_placeholder_secret(raw_tokens) or _is_placeholder_secret(hmac_secret):
+    if is_placeholder_secret(raw_tokens):
         raise HTTPException(
             status_code=503,
-            detail="Protected runtime requires non-placeholder LOOPGUARD_OPERATOR_TOKENS and LOOPGUARD_APPROVAL_HMAC_SECRET",
+            detail="Protected runtime requires non-placeholder LOOPGUARD_OPERATOR_TOKENS",
         )
-    if len(hmac_secret.encode("utf-8")) < 16:
-        raise HTTPException(
-            status_code=503,
-            detail="LOOPGUARD_APPROVAL_HMAC_SECRET must be at least 16 bytes",
-        )
+    try:
+        validate_production_credential(hmac_secret, name="LOOPGUARD_APPROVAL_HMAC_SECRET")
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     try:
         tokens = json.loads(raw_tokens)
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Invalid LOOPGUARD_OPERATOR_TOKENS config: {exc}") from exc
     if not isinstance(tokens, dict) or not tokens:
         raise HTTPException(status_code=503, detail="LOOPGUARD_OPERATOR_TOKENS must be a non-empty JSON object")
+    validated_tokens: dict[str, str] = {}
     for op_id, tok in tokens.items():
-        if not str(op_id).strip() or _is_placeholder_secret(str(tok)):
-            raise HTTPException(status_code=503, detail="Operator credentials must be non-placeholder")
+        op_key = str(op_id).strip()
+        if not op_key:
+            raise HTTPException(status_code=503, detail="Operator credentials must use non-empty operator IDs")
+        if not isinstance(tok, str):
+            raise HTTPException(status_code=503, detail=f"Operator token for '{op_key}' must be a string")
+        try:
+            validate_production_credential(tok, name=f"LOOPGUARD_OPERATOR_TOKENS[{op_key!r}]")
+        except ValueError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        validated_tokens[op_key] = tok.strip()
 
     rt_db = os.getenv("LOOPGUARD_RUNTIME_DB", "data/runtime_api.db")
     billing_url = os.getenv("LOOPGUARD_BILLING_SERVICE_URL", "").strip() or None
     billing_tok = os.getenv("LOOPGUARD_BILLING_SERVICE_TOKEN", "").strip() or None
-    if billing_url and (
-        _is_placeholder_secret(billing_tok or "")
-        or len((billing_tok or "").encode("utf-8")) < 16
-    ):
-        raise HTTPException(
-            status_code=503,
-            detail="Remote billing service requires non-placeholder LOOPGUARD_BILLING_SERVICE_TOKEN (>= 16 bytes)",
-        )
+    if billing_url:
+        try:
+            validate_production_credential(billing_tok, name="LOOPGUARD_BILLING_SERVICE_TOKEN")
+        except ValueError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
     svc_db = None if billing_url else os.getenv("LOOPGUARD_BILLING_DB", "data/billing_service.db")
-    _runtime_container = RuntimeServiceContainer(
-        runtime_db_path=rt_db,
-        billing_db_path=svc_db,
-        billing_service_url=billing_url,
-        billing_service_token=billing_tok,
-        operator_tokens={str(k): str(v) for k, v in tokens.items()},
-        approval_hmac_secret=hmac_secret,
-    )
+    try:
+        _runtime_container = RuntimeServiceContainer(
+            runtime_db_path=rt_db,
+            billing_db_path=svc_db,
+            billing_service_url=billing_url,
+            billing_service_token=billing_tok,
+            operator_tokens=validated_tokens,
+            approval_hmac_secret=hmac_secret,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     return _runtime_container
 
 

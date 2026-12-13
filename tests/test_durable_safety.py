@@ -1275,7 +1275,7 @@ def _mp_resume_race_worker(args: tuple[str, str, str, Any]) -> tuple[str, bool, 
         production_mode=True,
         use_human_interrupt=True,
         approval_ttl_seconds=60.0,
-        approval_hmac_secret="mp-race-hmac-secret-1234",
+        approval_hmac_secret="mp-race-hmac-secret-1234567890abcdef",
         durable_db_path=runtime_db,
     )
     barrier.wait(timeout=15.0)
@@ -1309,7 +1309,7 @@ def test_true_multiprocess_approval_resume_race_exactly_once(tmp_path: Path) -> 
         production_mode=True,
         use_human_interrupt=True,
         approval_ttl_seconds=60.0,
-        approval_hmac_secret="mp-race-hmac-secret-1234",
+        approval_hmac_secret="mp-race-hmac-secret-1234567890abcdef",
         durable_db_path=runtime_db,
     )
     paused = runner.run(
@@ -1370,7 +1370,7 @@ def test_crash_recovery_matrix_across_resume_stages(tmp_path: Path) -> None:
             production_mode=True,
             use_human_interrupt=True,
             approval_ttl_seconds=60.0,
-            approval_hmac_secret="crash-matrix-hmac-key-123",
+            approval_hmac_secret="crash-matrix-hmac-key-1234567890abcd",
             durable_db_path=db_file,
         )
 

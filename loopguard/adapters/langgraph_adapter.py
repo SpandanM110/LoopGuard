@@ -21,6 +21,7 @@ from loopguard.adapters.durable_checkpoint import (
     SQLiteCheckpointSaver,
     parse_persisted_expiry,
     redact_audit_payload,
+    validate_production_credential,
 )
 from loopguard.controller.recovery import (
     InMemoryIdempotencyStore,
@@ -239,13 +240,7 @@ class LoopGuardLangGraphRunner:
                     f"production_mode=True requires argument schemas for every approved tool; missing: {missing_schemas}"
                 )
         if approval_hmac_secret is not None:
-            sec_bytes = (
-                approval_hmac_secret.encode("utf-8")
-                if isinstance(approval_hmac_secret, str)
-                else approval_hmac_secret
-            )
-            if len(sec_bytes) < 16:
-                raise ValueError("approval_hmac_secret must be at least 16 bytes")
+            validate_production_credential(approval_hmac_secret, name="approval_hmac_secret")
         validated_ttl = _validate_approval_ttl(approval_ttl_seconds, name="approval_ttl_seconds")
         if eff_require_expiry and validated_ttl is None:
             raise ValueError(

@@ -13,23 +13,17 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from examples.independent_agent import IndependentBillingService
+from loopguard.adapters.durable_checkpoint import validate_production_credential
 
 _service: IndependentBillingService | None = None
-_PLACEHOLDER_PREFIXES = ("replace-with-", "replace_", "your_", "your-", "changeme", "placeholder", "example-")
-_WEAK_EXACT_SECRETS = {"secret", "password", "changeme", "placeholder", "example", "dummy", "test", "admin", "token"}
-
-
-def _is_placeholder_secret(val: str) -> bool:
-    low = val.strip().lower()
-    return (not low) or (low in _WEAK_EXACT_SECRETS) or any(low.startswith(p) for p in _PLACEHOLDER_PREFIXES)
 
 
 def _validate_billing_token_config() -> str:
     expected = os.getenv("LOOPGUARD_BILLING_SERVICE_TOKEN", "").strip()
-    if _is_placeholder_secret(expected) or len(expected.encode("utf-8")) < 16:
-        raise RuntimeError(
-            "Billing service requires non-placeholder LOOPGUARD_BILLING_SERVICE_TOKEN (>= 16 bytes)"
-        )
+    try:
+        validate_production_credential(expected, name="LOOPGUARD_BILLING_SERVICE_TOKEN")
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
     return expected
 
 
